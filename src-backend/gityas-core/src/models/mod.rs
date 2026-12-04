@@ -21,7 +21,7 @@ pub use branch::{Branch, BranchKind};
 pub use cache::{CommitRow, RefTip, RefsFingerprint};
 pub use commit::{Commit, CommitBody, CommitWrapper, ResetMode};
 pub use conflict::{ConflictChunk, ConflictSide, ConflictSides, ConflictType, DeletedMergeAction, MergeConflict};
-pub use file::{ChangeCounts, Delta, DeltaChange, FileState};
+pub use file::{ChangeCounts, Delta, DeltaChange, FileState, UNTRACKED_DIR_LIMIT};
 pub use head::Head;
 pub use history::{BlameHunk, FileBlame, FileHistoryEntry};
 pub use outcome::{AbortMergeOutcome, FetchSummary, MergeOutcome, PullOutcome, PushOutcome, RefUpdate, RemoteFetch, StashApplyOutcome};

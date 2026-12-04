@@ -476,6 +476,7 @@ pub fn view(ui: &mut Ui, app: &mut GitYasApp, origin: &DiffRequest) {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(p.bg_graph))
                 .show(ui, |ui| {
+                    crate::ui::middle_autoscroll(ui);
                     let Some(tab) = app.tabs.get_mut(&repo) else { return };
                     blame_body(ui, p, &request, &mut tab.file, &mut acts);
                 });

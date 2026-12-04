@@ -271,6 +271,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut GitYasApp, path: &Path, state: &mut St
     let menu_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut request = None;
     egui::CentralPanel::default().frame(Frame::new().fill(p.bg_graph)).show(ui, |ui| {
+        crate::ui::middle_autoscroll(ui);
         let edits = header(ui, p, path, state, saving, &mut request);
         if let State::Editor(editor) = state {
             for edit in edits {
@@ -1381,6 +1382,7 @@ fn source_pane(ui: &mut Ui, p: &Palette, editor: &mut Editor, side: Side, label:
             }
         }
     });
+    crate::ui::autoscroll_area(ui.ctx(), &out, [true, true]);
     record_scroll(ui, editor, pane, &out, ROW_H, programmatic);
 }
 
@@ -1619,6 +1621,7 @@ fn output_pane(ui: &mut Ui, p: &Palette, path: &Path, editor: &mut Editor, heigh
             state_chip(ui, p, &model.chunks()[i], pos2(clip.right() - 10.0, top + row_h / 2.0));
         }
     });
+    crate::ui::autoscroll_area(ui.ctx(), &out, [true, true]);
     record_scroll(ui, editor, Pane::Output, &out, row_h, programmatic);
 }
 

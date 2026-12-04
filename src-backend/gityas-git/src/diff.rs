@@ -93,6 +93,9 @@ pub fn get_file_diff(repo: &Repository, target: &DiffTarget, delta: &Delta, conf
             delta.path.display()
         )));
     }
+    if delta.is_untracked_dir() && matches!(target, DiffTarget::WorkingTree { .. }) {
+        return Ok(FileDiff::without_content(DiffKind::UntrackedFolder));
+    }
     let want_new = repo_path_bytes(&delta.path)?;
     let want_old = delta.old_path.as_deref().map(repo_path_bytes).transpose()?;
 

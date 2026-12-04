@@ -78,6 +78,8 @@ pub fn stash_files(
     message: Option<&str>,
     include_untracked: bool,
 ) -> Result<Oid> {
+    let (files, _) = super::expand_untracked_dirs(repo, files)?;
+    let files = files.as_slice();
     let workdir = ensure_workdir(repo)?.to_path_buf();
     let sig = signature_now(signature)?;
     if files.is_empty() {

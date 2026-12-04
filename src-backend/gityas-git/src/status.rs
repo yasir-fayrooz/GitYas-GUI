@@ -5,6 +5,8 @@
 //! * every libgit2 delta kind maps to a [`DeltaChange`]; no single entry can fail the refresh;
 //! * renames are detected HEAD→index and index→workdir (including rewrites);
 //! * untracked files are listed individually (untracked directories are recursed), ignored files are excluded;
+//!   an untracked folder holding more than [`UNTRACKED_DIR_LIMIT`] files is one `dir/` entry instead, found by a
+//!   bounded walk (see `large_untracked_dirs`) and never walked by the status itself;
 //! * a conflicted path is listed **once**, in `unstaged`, with `DeltaChange::Conflicted` (that is where the UI
 //!   resolves it), never in `staged`;
 //! * submodules are included (a moved or dirty submodule shows as `Modified`);
@@ -113,17 +115,27 @@ fn status_options() -> StatusOptions {
 pub fn get_status<R: GixRepo + ?Sized>(repo: &R) -> Result<FileState> {
     let repo = repo.gix()?;
     let workdir = gix_workdir(&repo)?.to_path_buf();
+    let index = repo.index_or_empty().map_err(gix_error)?;
+    let grouped = large_untracked_dirs(&repo, &index, &workdir)?;
+    // Grouped folders are left out of the walk entirely (they hold no index or HEAD entries, so nothing staged or
+    // tracked is hidden) and listed as one entry each below.
+    let patterns = if grouped.is_empty() {
+        Vec::new()
+    } else {
+        pathspec_without(&repo, &index, &workdir, &grouped)
+    };
     let rewrites = gix::diff::Rewrites::default();
     let platform = repo
         .status(gix::progress::Discard)
         .map_err(gix_error)?
+        .index(index.into())
         .untracked_files(gix::status::UntrackedFiles::Files)
         .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
         .index_worktree_rewrites(Some(rewrites))
         .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites));
     let mut state = FileState::default();
     let mut staged_changes = Vec::new();
-    for item in platform.into_iter(None).map_err(gix_error)? {
+    for item in platform.into_iter(patterns).map_err(gix_error)? {
         match item.map_err(gix_error)? {
             gix::status::Item::IndexWorktree(item) => {
                 if let Some(delta) = worktree_delta(&item) {
@@ -150,10 +162,257 @@ pub fn get_status<R: GixRepo + ?Sized>(repo: &R) -> Result<FileState> {
     follow_linked_dirs(&workdir, &mut state.unstaged)?;
     #[cfg(not(windows))]
     let _ = workdir;
+    state.unstaged.extend(grouped.iter().map(|dir| {
+        let mut bytes = dir.to_vec();
+        bytes.push(b'/');
+        Delta::new(path_from_bytes(&bytes), DeltaChange::Untracked)
+    }));
     sort_deltas(&mut state.staged);
     sort_deltas(&mut state.unstaged);
     state.unstaged.dedup();
     Ok(state)
+}
+
+pub use gityas_core::models::UNTRACKED_DIR_LIMIT;
+
+/// The untracked folders [`get_status`] lists as one entry (see [`UNTRACKED_DIR_LIMIT`]), repository-relative
+/// without a trailing `/`.
+///
+/// The walk is bounded: each folder is read only until it is known to exceed the limit. Untracked folders are
+/// found from the index without walking tracked ones file by file: every child directory of a directory that holds
+/// index entries, which itself holds none, is untracked as a whole. A folder known to HEAD is never grouped, so
+/// staged deletions under it stay visible; nested repositories are left to the status walk (it lists them as one
+/// entry already). Comparisons with index paths ignore ASCII case, which can only keep a folder from being grouped.
+fn large_untracked_dirs(repo: &gix::Repository, index: &gix::index::State, workdir: &std::path::Path) -> Result<Vec<Vec<u8>>> {
+    use gix::bstr::ByteSlice;
+
+    // Lowercased, for membership; `dirs` keeps each directory as the index spells it, for reading.
+    let mut tracked_dirs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut dirs: Vec<&[u8]> = vec![b""];
+    tracked_dirs.insert(Vec::new());
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(index);
+        let mut dir = path;
+        while let Some(slash) = dir.rfind_byte(b'/') {
+            dir = &dir[..slash];
+            if !tracked_dirs.insert(dir.to_ascii_lowercase()) {
+                break;
+            }
+            dirs.push(dir);
+        }
+    }
+
+    let mut excludes = repo
+        .excludes(
+            index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .map_err(gix_error)?;
+    let mut counter = DirCounter {
+        workdir,
+        excludes: &mut excludes,
+        big: Vec::new(),
+    };
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(workdir.join(path_from_bytes(dir))) else {
+            continue;
+        };
+        for item in read.flatten() {
+            if !item.file_type().is_ok_and(|t| t.is_dir()) || item.file_name() == ".git" {
+                continue;
+            }
+            let Some(rel) = rel_join(dir, &item.file_name()) else { continue };
+            let lower = rel.to_ascii_lowercase();
+            // A submodule (a gitlink entry) is a directory that is also an index path.
+            if tracked_dirs.contains(&lower) || index.entry_by_path(rel.as_bstr()).is_some() {
+                continue;
+            }
+            counter.consider(rel);
+        }
+    }
+    let mut big = counter.big;
+    if !big.is_empty()
+        && let Ok(tree) = repo.head_tree()
+    {
+        big.retain(|dir| tree.lookup_entry_by_path(path_from_bytes(dir)).ok().flatten().is_none());
+    }
+    big.sort();
+    Ok(big)
+}
+
+/// Most patterns [`pathspec_without`] spells out; past this, matching them would cost more than walking the folders.
+const MAX_SIBLING_PATTERNS: usize = 2000;
+
+/// A pathspec for "everything but `grouped`". gitoxide never prunes a directory a pathspec *excludes* (it walks it
+/// to the bottom and drops what it finds), but skips one that no pattern could match. So the grouped folders are
+/// left out positively: every sibling along the way from the root to each grouped folder, from the disk, the index
+/// and HEAD (deleted and staged paths must stay matched), as a literal pattern. With more than
+/// [`MAX_SIBLING_PATTERNS`] of those, plain exclude patterns instead: the same result, without the speed-up.
+fn pathspec_without(
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    workdir: &std::path::Path,
+    grouped: &[Vec<u8>],
+) -> Vec<gix::bstr::BString> {
+    use gix::bstr::{BString, ByteSlice};
+    use std::collections::BTreeSet;
+
+    let mut ancestors: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for dir in grouped {
+        let mut cur: &[u8] = dir;
+        ancestors.insert(Vec::new());
+        while let Some(slash) = cur.rfind_byte(b'/') {
+            cur = &cur[..slash];
+            ancestors.insert(cur.to_vec());
+        }
+    }
+    let skip: BTreeSet<&[u8]> = ancestors
+        .iter()
+        .map(Vec::as_slice)
+        .chain(grouped.iter().map(Vec::as_slice))
+        .collect();
+    let head = repo.head_tree().ok();
+    let mut children: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for dir in &ancestors {
+        // On disk.
+        if let Ok(read) = std::fs::read_dir(workdir.join(path_from_bytes(dir))) {
+            for item in read.flatten() {
+                if item.file_name() != ".git"
+                    && let Some(rel) = rel_join(dir, &item.file_name())
+                {
+                    children.insert(rel);
+                }
+            }
+        }
+        // In the index (deleted files).
+        let mut prefix = dir.clone();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        let entries = if prefix.is_empty() {
+            Some(index.entries())
+        } else {
+            index.prefixed_entries(prefix.as_bstr())
+        };
+        for entry in entries.into_iter().flatten() {
+            let rest = &entry.path(index)[prefix.len()..];
+            let name = rest.find_byte(b'/').map_or(rest, |slash| &rest[..slash]);
+            let mut rel = prefix.clone();
+            rel.extend_from_slice(name);
+            children.insert(rel);
+        }
+        // In HEAD (staged deletions).
+        let tree = match &head {
+            Some(root) if dir.is_empty() => Some(root.clone()),
+            Some(root) => root
+                .lookup_entry_by_path(path_from_bytes(dir))
+                .ok()
+                .flatten()
+                .and_then(|entry| entry.object().ok())
+                .and_then(|object| object.try_into_tree().ok()),
+            None => None,
+        };
+        if let Some(tree) = tree
+            && let Ok(decoded) = tree.decode()
+        {
+            for entry in &decoded.entries {
+                let mut rel = prefix.clone();
+                rel.extend_from_slice(entry.filename);
+                children.insert(rel);
+            }
+        }
+        if children.len() > MAX_SIBLING_PATTERNS {
+            break;
+        }
+    }
+    let spec = |magic: &str, path: &[u8], trailing: &[u8]| {
+        let mut spec = BString::from(magic);
+        spec.extend_from_slice(path);
+        spec.extend_from_slice(trailing);
+        spec
+    };
+    let patterns: Vec<BString> = children
+        .iter()
+        .filter(|rel| !skip.contains(rel.as_slice()))
+        .map(|rel| spec(":(top,literal)", rel, b""))
+        .collect();
+    if patterns.is_empty() || children.len() > MAX_SIBLING_PATTERNS {
+        return grouped.iter().map(|dir| spec(":(top,exclude,literal)", dir, b"/")).collect();
+    }
+    patterns
+}
+
+/// `parent/name` as repository-relative bytes (`name` alone at the root); `None` for a name that is not valid in
+/// a git path on this platform.
+fn rel_join(parent: &[u8], name: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    let name = gix::path::os_str_into_bstr(name).ok()?;
+    let mut rel = parent.to_vec();
+    if !rel.is_empty() {
+        rel.push(b'/');
+    }
+    rel.extend_from_slice(name);
+    Some(rel)
+}
+
+/// The bounded count behind [`large_untracked_dirs`].
+struct DirCounter<'a, 'repo> {
+    workdir: &'a std::path::Path,
+    excludes: &'a mut gix::AttributeStack<'repo>,
+    /// Untracked folders over the limit found so far.
+    big: Vec<Vec<u8>>,
+}
+
+impl DirCounter<'_, '_> {
+    /// Records the untracked folder `rel` if it holds more than [`UNTRACKED_DIR_LIMIT`] files.
+    fn consider(&mut self, rel: Vec<u8>) {
+        if self.is_ignored(&rel, true) || self.is_repository(&rel) {
+            return;
+        }
+        if self.count(&rel, 0) > UNTRACKED_DIR_LIMIT {
+            self.big.push(rel);
+        }
+    }
+
+    /// Files under `rel` that are not ignored (a nested repository counts as one), with `before` already counted;
+    /// stops as soon as the total passes the limit. An unreadable folder counts as empty: it is never grouped for
+    /// that, and the status walk reports what it can.
+    fn count(&mut self, rel: &[u8], before: usize) -> usize {
+        let Ok(read) = std::fs::read_dir(self.workdir.join(path_from_bytes(rel))) else {
+            return before;
+        };
+        let mut total = before;
+        for item in read.flatten() {
+            if total > UNTRACKED_DIR_LIMIT {
+                break;
+            }
+            let Some(child) = rel_join(rel, &item.file_name()) else {
+                total += 1;
+                continue;
+            };
+            let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+            if self.is_ignored(&child, is_dir) {
+                continue;
+            }
+            if !is_dir || self.is_repository(&child) {
+                total += 1;
+            } else {
+                total = self.count(&child, total);
+            }
+        }
+        total
+    }
+
+    fn is_ignored(&mut self, rel: &[u8], is_dir: bool) -> bool {
+        let mode = is_dir.then_some(gix::index::entry::Mode::DIR);
+        self.excludes
+            .at_path(path_from_bytes(rel), mode)
+            .is_ok_and(|platform| platform.is_excluded())
+    }
+
+    fn is_repository(&self, rel: &[u8]) -> bool {
+        std::fs::symlink_metadata(self.workdir.join(path_from_bytes(rel)).join(".git")).is_ok()
+    }
 }
 
 /// The unstaged (index→worktree) part of [`get_status`] for `paths` only (repository-relative files or

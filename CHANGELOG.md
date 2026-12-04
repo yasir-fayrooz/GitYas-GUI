@@ -12,6 +12,29 @@ How to write it:
   [links](https://example.com) and code blocks.
 - Write for users, not for the commit log: what they can now do, what behaves differently, what is fixed.
 
+## [1.2.1] - 2026-12-04
+
+### Added
+
+- **Folder browser for large untracked folders.** Click a grouped folder in **Unstaged files** to browse what is
+  inside it, in place of the diff. You can filter by name, expand subfolders, and select files and folders with
+  Ctrl/Cmd+click, Shift+click and Ctrl/Cmd+A. Then stage or discard just the selected ones.
+- **Middle-click autoscroll**, like in a web browser. Click the middle mouse button in the diff viewer, blame view or
+  merge editor, then move the mouse away from the marker to scroll that way (up, down, sideways or diagonally),
+  faster the further you go. Click again or press Esc to stop. Holding the middle button works too: scrolling stops
+  when you let go.
+
+### Changed
+
+- An untracked folder with more than 500 files (for example a leftover `target/` or `node_modules/` that is no
+  longer ignored) now shows up as one folder entry instead of thousands of files. This keeps GitYas fast. Staging,
+  discarding or stashing the folder includes every untracked file in it; discarding keeps ignored files and removes
+  the folders it empties. Folders that are part of the last commit are always listed file by file.
+
+### Fixed
+
+- Repositories with a huge untracked folder no longer slow GitYas down while it lists changes or watches for edits.
+
 ## [1.2.0] - 2026-11-28
 
 ### Added

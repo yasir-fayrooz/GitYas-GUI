@@ -318,7 +318,10 @@ enum Verdict {
     Gone,
 }
 
-fn judge(layout: &Layout, batch: &Batch, repo_path: &Path) -> Verdict {
+/// `grouped`: untracked folders the current status lists as one entry ([`crate::worktree_status::grouped_dirs`]).
+/// Changes inside one that still exists are dropped: they cannot change the status (a build writing thousands of
+/// files there would otherwise rescan it on every batch).
+fn judge(layout: &Layout, batch: &Batch, repo_path: &Path, grouped: &[PathBuf]) -> Verdict {
     if !layout.exists() {
         return Verdict::Gone;
     }
@@ -335,7 +338,28 @@ fn judge(layout: &Layout, batch: &Batch, repo_path: &Path) -> Verdict {
     // Working-tree paths behind `what.files`; `None` once something else changes the status (the index, ignore or
     // attribute rules, submodule config) or there are too many to patch.
     let mut changed: Option<Vec<PathBuf>> = Some(Vec::new());
+    let mut grouped_exists: HashMap<&Path, bool> = HashMap::new();
+    let mut inside_grouped = |rel: &Path| {
+        grouped.iter().any(|dir| {
+            crate::worktree_status::covers(dir, rel)
+                && !crate::worktree_status::covers(rel, dir)
+                && *grouped_exists.entry(dir.as_path()).or_insert_with(|| {
+                    layout
+                        .workdir
+                        .as_ref()
+                        .is_some_and(|w| std::fs::symlink_metadata(w.join(dir)).is_ok_and(|m| m.is_dir()))
+                })
+        })
+    };
     for path in &batch.paths {
+        // Ignore and attribute files still count: they can change what the folder holds.
+        if !grouped.is_empty()
+            && let Some(rel) = layout.worktree_path(path)
+            && !matches!(rel.file_name().and_then(OsStr::to_str), Some(".gitignore" | ".gitattributes"))
+            && inside_grouped(&rel)
+        {
+            continue;
+        }
         let Some(kind) = layout.classify(path, &mut ignore) else { continue };
         what = what.union(refresh_for(path, kind));
         if kind != WatchKind::Files {
@@ -464,7 +488,8 @@ async fn run(inner: Arc<Inner>, ctx: SessionCtx, backend: Backend) {
         let judged = {
             let layout = Arc::clone(&layout);
             let path = ctx.path.clone();
-            inner.blocking(move || Ok(judge(&layout, &batch, &path))).await
+            let grouped = crate::worktree_status::grouped_dirs(&inner, &ctx);
+            inner.blocking(move || Ok(judge(&layout, &batch, &path, &grouped))).await
         };
         let (what, changed) = match judged {
             Ok(Verdict::Refresh(what, changed)) => (what, changed),
@@ -626,7 +651,7 @@ mod tests {
                 paths: paths.iter().map(|p| root.join(p)).collect(),
                 errors: 0,
             };
-            judge(&l, &batch, dir.path())
+            judge(&l, &batch, dir.path(), &[])
         };
         let files = |paths: &[&str]| Some(paths.iter().map(PathBuf::from).collect::<Vec<_>>());
         assert_eq!(
@@ -647,7 +672,50 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(verdict(&many), Verdict::Refresh(Refresh::FILES, None));
         let lost = Batch { paths: vec![], errors: 1 };
-        assert_eq!(judge(&l, &lost, dir.path()), Verdict::Refresh(Refresh::ALL, None));
+        assert_eq!(judge(&l, &lost, dir.path(), &[]), Verdict::Refresh(Refresh::ALL, None));
+    }
+
+    /// A build writing into a folder the status lists as one entry refreshes nothing while the folder exists.
+    #[test]
+    fn changes_inside_a_grouped_folder_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let l = Layout::of(&repo).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("old/target")).unwrap();
+        let grouped = [PathBuf::from("old")];
+        let verdict = |paths: &[&str]| {
+            let batch = Batch {
+                paths: paths.iter().map(|p| root.join(p)).collect(),
+                errors: 0,
+            };
+            judge(&l, &batch, dir.path(), &grouped)
+        };
+        let many: Vec<String> = (0..1000).map(|i| format!("old/target/debug/f{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(verdict(&many), Verdict::Refresh(Refresh::NONE, None));
+        let files = |paths: &[&str]| Some(paths.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(
+            verdict(&["old/target/x", "a.txt"]),
+            Verdict::Refresh(Refresh::FILES, files(&["a.txt"])),
+            "changes elsewhere still count"
+        );
+        assert_eq!(
+            verdict(&["old"]),
+            Verdict::Refresh(Refresh::FILES, files(&["old"])),
+            "the folder itself is not inside it"
+        );
+        assert_eq!(
+            verdict(&["old/.gitignore"]),
+            Verdict::Refresh(Refresh::FILES, None),
+            "rules still count"
+        );
+        std::fs::remove_dir_all(root.join("old")).unwrap();
+        assert_eq!(
+            verdict(&["old/target/x"]),
+            Verdict::Refresh(Refresh::FILES, files(&["old/target/x"])),
+            "a deleted folder's changes count"
+        );
     }
 
     #[test]

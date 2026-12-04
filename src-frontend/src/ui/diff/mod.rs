@@ -343,6 +343,11 @@ pub fn open(app: &mut GitYasApp, request: DiffRequest) {
     }
 }
 
+/// An untracked folder entry: shown in the folder browser instead of a diff.
+fn is_folder(request: &DiffRequest) -> bool {
+    request.file.is_untracked_dir() && request.target == DiffTarget::WorkingTree { staged: false }
+}
+
 /// A file list click: shows `request`, or closes the diff when it already shows that file.
 pub fn toggle(app: &mut GitYasApp, request: DiffRequest) {
     let showing = app.tab().is_some_and(
@@ -404,6 +409,10 @@ pub fn on_event(app: &mut GitYasApp, event: &AppEvent) {
                 target: request.target.clone(),
                 file: delta.clone(),
             });
+        }
+        Some(_) if is_folder(request) => {
+            let request = request.clone();
+            crate::ui::worktree::folder::reload(app, &request);
         }
         Some(_) => {
             let request = request.clone();
@@ -881,6 +890,10 @@ pub(crate) fn view_embedded(ui: &mut Ui, app: &mut GitYasApp, request: &DiffRequ
 }
 
 fn show(ui: &mut Ui, app: &mut GitYasApp, request: &DiffRequest, embedded: bool) {
+    if is_folder(request) {
+        crate::ui::worktree::folder::view(ui, app, request);
+        return;
+    }
     let Some(repo) = app.store.active.clone() else { return };
     let needs_fetch = {
         let tab = app.tabs.entry(repo.clone()).or_default();
@@ -905,6 +918,7 @@ fn show(ui: &mut Ui, app: &mut GitYasApp, request: &DiffRequest, embedded: bool)
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.bg_graph))
         .show(ui, |ui| {
+            crate::ui::middle_autoscroll(ui);
             let Some(tab) = app.tabs.get_mut(&repo) else { return };
             let d = &mut tab.diff;
             let mode = d.effective_mode(settings_mode);
@@ -1186,6 +1200,15 @@ fn body(ui: &mut Ui, p: &Palette, request: &DiffRequest, d: &mut DiffTab, mode: 
                 Some("Git treats this file as binary, so there are no lines to compare."),
                 |_| {},
             );
+            return;
+        }
+        DiffKind::UntrackedFolder => {
+            let body = format!(
+                "It holds more than {} untracked files, so GitYas lists it as one entry to stay fast. Stage, discard or \
+                 stash it from the file list, or add it to .gitignore if it is build output.",
+                gityas_core::models::UNTRACKED_DIR_LIMIT
+            );
+            panel(ui, p, icon::FOLDER, "Untracked folder", Some(&body), |_| {});
             return;
         }
         DiffKind::TooLarge { bytes } => {

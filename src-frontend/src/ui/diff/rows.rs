@@ -226,6 +226,7 @@ pub(crate) fn virtual_rows(
             })
         })
         .inner;
+    crate::ui::autoscroll_area(ui.ctx(), &out, [false, true]);
     (out.state.offset.y / ROW_HEIGHT).floor().max(0.0) as usize
 }
 
@@ -237,6 +238,9 @@ pub(crate) fn scroll_horizontally(ui: &Ui, rect: Rect, offset: &mut f32, max: f3
             if i.modifiers.shift && d.x == 0.0 { d.y } else { d.x }
         });
         *offset -= dx;
+    }
+    if let Some(step) = crate::ui::autoscroll_step(ui.ctx(), rect) {
+        *offset += step.x;
     }
     *offset = offset.clamp(0.0, max.max(0.0));
 }

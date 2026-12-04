@@ -10,6 +10,7 @@
 
 mod commit_box;
 mod files;
+pub(crate) mod folder;
 pub(crate) mod model;
 mod stash;
 #[cfg(test)]

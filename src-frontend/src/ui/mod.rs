@@ -266,6 +266,10 @@ pub fn plain_cursor(resp: &Response) {
 /// cursor of its own. Covers the custom-painted rows too, which egui's `Visuals::interact_cursor` does not.
 pub fn pointer_cursor(ctx: &egui::Context) {
     let plain = ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<PlainCursor>(egui::Id::NULL).0));
+    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(MIDDLE_PANNING))) == Some(true) {
+        ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
+        return;
+    }
     if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default || ctx.dragged_id().is_some() {
         return;
     }
@@ -277,6 +281,174 @@ pub fn pointer_cursor(ctx: &egui::Context) {
     });
     if clickable {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// Temp-data key: a middle-button autoscroll is running this frame.
+const MIDDLE_PANNING: &str = "middle_panning";
+
+/// Pointer distance from the anchor (points) that scrolls nothing, so a click with a slight wobble stays still.
+const AUTOSCROLL_DEAD_ZONE: f32 = 10.0;
+/// Scroll speed per point of distance beyond the dead zone, in points per second.
+const AUTOSCROLL_SPEED: f32 = 8.0;
+/// A middle press released within this distance of where it started is a click: scrolling then keeps going until the
+/// next click. Moved further, it was a hold, and letting go stops.
+const AUTOSCROLL_CLICK_SLOP: f32 = 6.0;
+
+/// A running autoscroll: where it started, and whether it outlives the middle button (started by a click).
+#[derive(Clone, Copy, Debug)]
+struct Autoscroll {
+    anchor: egui::Pos2,
+    sticky: bool,
+    frame: u64,
+}
+
+/// Browser-style middle-button autoscroll over `ui`'s rect. Click the middle button to drop an anchor; moving the
+/// pointer away from it scrolls that way (down, up, left, right or diagonally), faster the further away it is; any
+/// click or Esc stops. Holding the middle button works too: scrolling stops when it is let go.
+///
+/// Call it at the top of a viewer, then [`autoscroll_area`] after each of its scroll areas (or [`autoscroll_step`]
+/// for a hand-made scroll): the area under the anchor scrolls, wherever the pointer has moved to since.
+pub fn middle_autoscroll(ui: &Ui) {
+    let ctx = ui.ctx().clone();
+    let id = ui.id().with("middle_autoscroll");
+    let frame = ctx.cumulative_frame_nr();
+    let (middle_pressed, middle_released, any_pressed, pos, dt) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.pointer.button_released(egui::PointerButton::Middle),
+            i.pointer.any_pressed(),
+            i.pointer.latest_pos(),
+            i.stable_dt.min(0.1),
+        )
+    });
+    // Dropped when the viewer was not drawn last frame (closed or switched away).
+    let mut state = ctx.data(|d| d.get_temp::<Autoscroll>(id)).filter(|s| s.frame + 1 >= frame);
+    let mut swallow_press = false;
+    match state.as_mut() {
+        None => {
+            if middle_pressed
+                && ui.is_enabled()
+                && let Some(p) = pos.filter(|p| ui.max_rect().contains(*p))
+            {
+                state = Some(Autoscroll {
+                    anchor: p,
+                    sticky: false,
+                    frame,
+                });
+                swallow_press = true;
+            }
+        }
+        Some(s) if s.sticky => {
+            // The click (or key) that ends it does nothing else.
+            if any_pressed || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                state = None;
+                swallow_press = any_pressed;
+            }
+        }
+        Some(_) => {}
+    }
+    if let Some(s) = state.as_mut()
+        && !s.sticky
+        && middle_released
+    {
+        if pos.is_some_and(|p| p.distance(s.anchor) <= AUTOSCROLL_CLICK_SLOP) {
+            s.sticky = true;
+        } else {
+            state = None;
+        }
+    }
+    // egui starts a widget drag with any button, and scroll areas ignore wheel input during a drag.
+    if (swallow_press || state.is_some()) && !ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed()) {
+        ctx.stop_dragging();
+    }
+    let Some(mut s) = state else {
+        ctx.data_mut(|d| d.remove::<Autoscroll>(id));
+        return;
+    };
+    s.frame = frame;
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    // The cursor is set at the end of the frame (in `pointer_cursor`), over the rows' own text cursor.
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(MIDDLE_PANNING), true));
+    if let Some(p) = pos {
+        let delta = autoscroll_delta(p - s.anchor, dt);
+        if delta != Vec2::ZERO {
+            let step = AutoscrollStep {
+                anchor: s.anchor,
+                delta,
+                frame,
+            };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(AUTOSCROLL_STEP), step));
+        }
+    }
+    paint_autoscroll_anchor(ui, s.anchor);
+    ctx.request_repaint();
+}
+
+/// Temp-data key: this frame's [`AutoscrollStep`].
+const AUTOSCROLL_STEP: &str = "autoscroll_step";
+
+/// How far the scroll area under `anchor` moves this frame.
+#[derive(Clone, Copy, Debug)]
+struct AutoscrollStep {
+    anchor: egui::Pos2,
+    delta: Vec2,
+    frame: u64,
+}
+
+/// Scroll-offset change for one frame of `dt` seconds with the pointer `offset` from the anchor. Each axis scrolls on
+/// its own, towards the pointer: below the anchor scrolls down (a growing offset).
+fn autoscroll_delta(offset: Vec2, dt: f32) -> Vec2 {
+    let axis = |d: f32| {
+        let beyond = (d.abs() - AUTOSCROLL_DEAD_ZONE).max(0.0);
+        d.signum() * beyond * AUTOSCROLL_SPEED * dt
+    };
+    Vec2::new(axis(offset.x), axis(offset.y))
+}
+
+/// This frame's autoscroll offset change for a scroll region at `rect`: `Some` while autoscrolling with the anchor
+/// inside it.
+pub fn autoscroll_step(ctx: &egui::Context, rect: egui::Rect) -> Option<Vec2> {
+    let step = ctx.data(|d| d.get_temp::<AutoscrollStep>(egui::Id::new(AUTOSCROLL_STEP)))?;
+    (step.frame == ctx.cumulative_frame_nr() && rect.contains(step.anchor)).then_some(step.delta)
+}
+
+/// Applies this frame's autoscroll to a scroll area just shown, when the anchor is inside it, along the `axes`
+/// (`[horizontal, vertical]`) it scrolls. Takes effect next frame.
+pub fn autoscroll_area<R>(ctx: &egui::Context, out: &egui::scroll_area::ScrollAreaOutput<R>, axes: [bool; 2]) {
+    let Some(delta) = autoscroll_step(ctx, out.inner_rect) else {
+        return;
+    };
+    let max = (out.content_size - out.inner_rect.size()).max(Vec2::ZERO);
+    let mut state = out.state;
+    for d in 0..2 {
+        if axes[d] {
+            state.offset[d] = (state.offset[d] + delta[d]).clamp(0.0, max[d]);
+        }
+    }
+    if state.offset != out.state.offset {
+        state.store(ctx, out.id);
+    }
+}
+
+/// The anchor: a ring with four arrows, as browsers draw it.
+fn paint_autoscroll_anchor(ui: &Ui, anchor: egui::Pos2) {
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id().with("autoscroll_anchor")));
+    let v = ui.visuals();
+    let fg = v.strong_text_color();
+    painter.circle(anchor, 14.0, v.window_fill, egui::Stroke::new(1.0, v.weak_text_color()));
+    painter.circle_filled(anchor, 2.0, fg);
+    for dir in [Vec2::UP, Vec2::DOWN, Vec2::LEFT, Vec2::RIGHT] {
+        let tip = anchor + dir * 10.0;
+        let base = anchor + dir * 5.5;
+        let side = dir.rot90() * 3.5;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + side, base - side],
+            fg,
+            egui::Stroke::NONE,
+        ));
     }
 }
 

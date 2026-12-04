@@ -236,12 +236,16 @@ fn push_rows(node: &DirNode, depth: usize, prefix: &Path, collapsed: &HashSet<Pa
 
 // ---- Rows -------------------------------------------------------------------------------------------------------
 
-/// File name and directory (with a trailing `/`) of a row; the full path if it has no file name.
+/// File name and directory (with a trailing `/`) of a row; the full path if it has no file name. An untracked
+/// folder entry keeps its trailing `/` (`target/`).
 pub fn split_path(delta: &Delta) -> (String, String) {
-    let name = delta
+    let mut name = delta
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| delta.path.to_string_lossy().into_owned());
+    if delta.is_untracked_dir() && !name.ends_with('/') {
+        name.push('/');
+    }
     let dir = delta
         .directory()
         // Git paths use `/` on every OS (the engine passes them through unchanged).
@@ -406,6 +410,25 @@ pub fn discard_confirm_text(files: &[&Delta]) -> (String, String, String) {
     let untracked = files.iter().filter(|d| d.change == DeltaChange::Untracked).count();
     let tracked = files.len() - untracked;
     let single = (files.len() == 1).then(|| files.first().map(|d| d.display_label())).flatten();
+    let folders = files.iter().filter(|d| d.is_untracked_dir()).count();
+    if folders > 0 {
+        let body = match (files.len(), single) {
+            (1, Some(name)) => format!("Delete every untracked file in {name}? Ignored files in it are kept."),
+            _ => format!(
+                "Discard {} selected {}, including every untracked file in {folders} {}? Ignored files are kept. \
+                 This can't be undone.",
+                files.len(),
+                if files.len() == 1 { "entry" } else { "entries" },
+                if folders == 1 { "folder" } else { "folders" }
+            ),
+        };
+        let (title, button) = if tracked == 0 {
+            ("Delete untracked files?", "Delete")
+        } else {
+            ("Discard changes?", "Discard")
+        };
+        return (title.into(), body, button.into());
+    }
     let body = match (tracked, untracked, single) {
         (0, 1, Some(name)) => format!("Delete untracked file {name}?"),
         (1, 0, Some(name)) => format!("Discard changes to {name}? This can't be undone."),
@@ -628,6 +651,12 @@ mod tests {
         assert_eq!(dir, "src/ui/");
         let (name, dir) = split_path(&d("top.txt", DeltaChange::Modified));
         assert_eq!((name.as_str(), dir.as_str()), ("top.txt", ""));
+        let (name, dir) = split_path(&d("old-app/target/", DeltaChange::Untracked));
+        assert_eq!(
+            (name.as_str(), dir.as_str()),
+            ("target/", "old-app/"),
+            "a folder entry keeps its slash"
+        );
         assert!(!is_lossy(&d("ok", DeltaChange::Added)));
         #[cfg(unix)]
         {
@@ -755,6 +784,22 @@ mod tests {
         assert_eq!(
             discard_confirm_text(&[&m, &u]).1,
             "Discard changes to 1 file and delete 1 untracked file? This can't be undone."
+        );
+        let folder = d("old-app/", DeltaChange::Untracked);
+        assert_eq!(
+            discard_confirm_text(&[&folder]),
+            (
+                "Delete untracked files?".into(),
+                "Delete every untracked file in old-app/? Ignored files in it are kept.".into(),
+                "Delete".into()
+            )
+        );
+        let (title, body, button) = discard_confirm_text(&[&m, &folder]);
+        assert_eq!((title.as_str(), button.as_str()), ("Discard changes?", "Discard"));
+        assert_eq!(
+            body,
+            "Discard 2 selected entries, including every untracked file in 1 folder? Ignored files are kept. This \
+             can't be undone."
         );
     }
 

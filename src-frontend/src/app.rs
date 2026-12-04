@@ -80,6 +80,8 @@ pub struct TabState {
     pub diff: ui::diff::DiffTab,
     pub file: ui::diff::file_tools::FileTools,
     pub merge: ui::merge::MergeTab,
+    /// The untracked folder browser (a grouped folder entry clicked).
+    pub folder: ui::worktree::folder::FolderTab,
 }
 
 /// Pages of the main window's side panels. Changes is pinned on the left and Branches on the right; Settings opens

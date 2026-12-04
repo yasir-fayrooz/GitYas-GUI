@@ -146,6 +146,7 @@ fn non_text_reason(side: &ConflictSide) -> Option<String> {
         DiffKind::Binary => Some("is a binary file".into()),
         DiffKind::NonUtf8 => Some("is not valid UTF-8 text".into()),
         DiffKind::TooLarge { bytes } => Some(format!("is too large to edit here ({})", format_size(bytes))),
+        DiffKind::UntrackedFolder => Some("is a folder".into()),
     }
 }
 

@@ -113,6 +113,17 @@ fn patch(inner: &Inner, ctx: &SessionCtx, repo: &git2::Repository, paths: &[Path
     {
         return Ok(None);
     }
+    // A grouped folder (one entry for many untracked files): re-checking a path in, at or above it would list its
+    // files one by one. The watcher already drops changes inside one that still exists, so this is a deleted or
+    // replaced folder, or a change above it.
+    if previous
+        .unstaged
+        .iter()
+        .filter(|d| d.is_untracked_dir())
+        .any(|g| paths.iter().any(|p| covers(p, &g.path) || covers(&g.path, p)))
+    {
+        return Ok(None);
+    }
     let fresh = gityas_git::status::get_status_paths(repo, paths)?;
     let mut unstaged: Vec<Delta> = previous.unstaged.into_iter().filter(|d| !touches(d)).collect();
     let pairable = |d: &Delta| matches!(d.change, DeltaChange::Deleted | DeltaChange::Untracked);
@@ -123,7 +134,11 @@ fn patch(inner: &Inner, ctx: &SessionCtx, repo: &git2::Repository, paths: &[Path
             return Ok(None); // a rename could pair them: let the full scan decide
         }
     }
+    let new_untracked = fresh.iter().any(|d| d.change == DeltaChange::Untracked);
     unstaged.extend(fresh);
+    if new_untracked && crowded_folder(&unstaged) {
+        return Ok(None); // a folder may now be over the limit and listed as one entry: the full scan decides
+    }
     gityas_git::status::sort_deltas(&mut unstaged);
     unstaged.dedup();
     let state = FileState {
@@ -138,9 +153,43 @@ fn patch(inner: &Inner, ctx: &SessionCtx, repo: &git2::Repository, paths: &[Path
     Ok(Some(state))
 }
 
+/// Some folder holds more untracked files (listed one by one) than [`gityas_git::status::UNTRACKED_DIR_LIMIT`]. The
+/// full scan then decides whether to list it as one entry; it does not when the folder holds tracked files.
+fn crowded_folder(unstaged: &[Delta]) -> bool {
+    let mut per_dir: std::collections::HashMap<&Path, usize> = std::collections::HashMap::new();
+    for delta in unstaged
+        .iter()
+        .filter(|d| d.change == DeltaChange::Untracked && !d.is_untracked_dir())
+    {
+        for dir in delta.path.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
+            let count = per_dir.entry(dir).or_default();
+            *count += 1;
+            if *count > gityas_git::status::UNTRACKED_DIR_LIMIT {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The untracked folders the session's last status lists as one entry ([`Delta::is_untracked_dir`]), for the
+/// file watcher: changes inside them do not change the status while they exist.
+pub(crate) fn grouped_dirs(inner: &Inner, ctx: &SessionCtx) -> Vec<PathBuf> {
+    match inner.worktree_status.lock().as_ref() {
+        Some(entry) if entry.generation == ctx.generation => entry
+            .state
+            .unstaged
+            .iter()
+            .filter(|d| d.is_untracked_dir())
+            .map(|d| PathBuf::from(d.path.to_string_lossy().trim_end_matches('/')))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `spec` (a changed path) covers `path` (a status entry): the same path, or `path` lies under the directory `spec`.
 /// Case-insensitive on Windows and macOS, whose file systems usually are.
-fn covers(spec: &Path, path: &Path) -> bool {
+pub(crate) fn covers(spec: &Path, path: &Path) -> bool {
     let norm = |p: &Path| {
         let text = p.to_string_lossy().replace('\\', "/");
         let text = text.trim_end_matches('/').to_owned();
@@ -253,6 +302,66 @@ mod tests {
         fx.write("b.txt", "b changed again\n");
         step(&t, &other, &fx, Some(&["b.txt"]), Scan::Full);
         step(&t, &other, &fx, Some(&["b.txt"]), Scan::Incremental);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grouped_folders_stay_one_entry_through_patches() {
+        let limit = gityas_git::status::UNTRACKED_DIR_LIMIT;
+        let t = test_engine();
+        let fx = Fixture::new();
+        let ctx = t.install_session(&fx.path);
+        for i in 0..=limit {
+            fx.write(&format!("big/f{i}.txt"), "x\n");
+        }
+        step(&t, &ctx, &fx, None, Scan::Full);
+        assert_eq!(grouped_dirs(&t.engine.inner, &ctx), [PathBuf::from("big")]);
+        // Re-checking inside it would list its files: the full scan keeps it one entry.
+        fx.write("big/more.txt", "x\n");
+        step(&t, &ctx, &fx, Some(&["big/more.txt"]), Scan::Full);
+        // An edit elsewhere still patches.
+        fx.write("a.txt", "a changed\n");
+        step(&t, &ctx, &fx, Some(&["a.txt"]), Scan::Incremental);
+
+        // A new folder growing past the limit in small batches becomes one entry.
+        let batch = |from: usize, to: usize| -> Vec<String> {
+            (from..to)
+                .map(|i| {
+                    let rel = format!("grow/f{i}.txt");
+                    fx.write(&rel, "x\n");
+                    rel
+                })
+                .collect()
+        };
+        let first = batch(0, 200);
+        step(
+            &t,
+            &ctx,
+            &fx,
+            Some(&first.iter().map(String::as_str).collect::<Vec<_>>()),
+            Scan::Incremental,
+        );
+        let second = batch(200, 400);
+        step(
+            &t,
+            &ctx,
+            &fx,
+            Some(&second.iter().map(String::as_str).collect::<Vec<_>>()),
+            Scan::Incremental,
+        );
+        let third = batch(400, limit + 1);
+        step(
+            &t,
+            &ctx,
+            &fx,
+            Some(&third.iter().map(String::as_str).collect::<Vec<_>>()),
+            Scan::Full,
+        );
+        assert_eq!(grouped_dirs(&t.engine.inner, &ctx), [PathBuf::from("big"), PathBuf::from("grow")]);
+
+        // Deleting it removes the entry.
+        std::fs::remove_dir_all(fx.path.join("big")).unwrap_or_else(|e| panic!("{e}"));
+        step(&t, &ctx, &fx, Some(&["big"]), Scan::Full);
+        assert_eq!(grouped_dirs(&t.engine.inner, &ctx), [PathBuf::from("grow")]);
     }
 
     #[test]

@@ -271,3 +271,162 @@ fn junction_with_tracked_files_is_walked_like_git_for_windows() {
     assert!(state.unstaged.is_empty(), "{state:?}");
     assert_eq!(as_porcelain(&state), repo.porcelain());
 }
+
+// --- Large untracked folders are listed as one entry ---------------------------------------------------------------
+
+use gityas_git::status::UNTRACKED_DIR_LIMIT;
+
+fn fill(repo: &TestRepo, dir: &str, files: usize) {
+    for i in 0..files {
+        repo.write(format!("{dir}/f{i}.txt"), "x\n");
+    }
+}
+
+fn unstaged_paths(state: &FileState) -> Vec<String> {
+    state.unstaged.iter().map(|d| d.path.to_string_lossy().replace('\\', "/")).collect()
+}
+
+#[test]
+fn untracked_folder_over_the_limit_is_one_entry() {
+    let repo = TestRepo::with_commit();
+    fill(&repo, "big", UNTRACKED_DIR_LIMIT + 1);
+    fill(&repo, "small", 3);
+    fill(&repo, "exact", UNTRACKED_DIR_LIMIT);
+    let state = get_status(&repo.open()).unwrap();
+    let paths = unstaged_paths(&state);
+    assert!(paths.contains(&"big/".to_owned()), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("big/f")), "big/ is not listed file by file");
+    assert_eq!(paths.iter().filter(|p| p.starts_with("small/")).count(), 3);
+    assert_eq!(paths.iter().filter(|p| p.starts_with("exact/")).count(), UNTRACKED_DIR_LIMIT);
+    let big = state.unstaged.iter().find(|d| d.path.to_string_lossy() == "big/").unwrap();
+    assert_eq!(big.change, DeltaChange::Untracked);
+    assert!(big.is_untracked_dir());
+}
+
+#[test]
+fn outermost_untracked_folder_is_the_entry() {
+    let repo = TestRepo::with_commit();
+    repo.write("tracked/keep.txt", "k\n");
+    repo.commit_all("tracked dir");
+    fill(&repo, "old-app", 2);
+    fill(&repo, "old-app/target/debug", UNTRACKED_DIR_LIMIT + 10);
+    fill(&repo, "tracked/out", UNTRACKED_DIR_LIMIT + 1);
+    let paths = unstaged_paths(&get_status(&repo.open()).unwrap());
+    assert_eq!(
+        paths,
+        ["old-app/", "tracked/out/"],
+        "like git status: the outermost untracked folder, also inside tracked folders"
+    );
+}
+
+#[test]
+fn ignored_files_do_not_count_towards_the_limit() {
+    let repo = TestRepo::init();
+    repo.write(".gitignore", "*.o\n");
+    repo.commit_all("ignore");
+    for i in 0..(UNTRACKED_DIR_LIMIT + 50) {
+        repo.write(format!("obj/f{i}.o"), "o\n");
+    }
+    fill(&repo, "obj", 2);
+    let paths = unstaged_paths(&get_status(&repo.open()).unwrap());
+    assert_eq!(paths, ["obj/f0.txt", "obj/f1.txt"]);
+}
+
+#[test]
+fn folder_removed_from_the_index_is_not_grouped() {
+    let repo = TestRepo::with_commit();
+    fill(&repo, "committed", UNTRACKED_DIR_LIMIT + 1);
+    repo.commit_all("oops, committed a build folder");
+    repo.git(&["rm", "-r", "-q", "--cached", "committed"]);
+    let state = get_status(&repo.open()).unwrap();
+    assert_eq!(state.staged.len(), UNTRACKED_DIR_LIMIT + 1, "every staged deletion is shown");
+    assert_eq!(state.unstaged.len(), UNTRACKED_DIR_LIMIT + 1, "and every untracked file");
+    assert!(
+        state
+            .unstaged
+            .iter()
+            .all(|d| d.change == DeltaChange::Untracked && !d.is_untracked_dir())
+    );
+}
+
+#[test]
+fn grouped_folder_can_be_staged_and_discarded() {
+    let repo = TestRepo::init();
+    repo.write(".gitignore", "*.keep\n");
+    repo.commit_all("ignore");
+    fill(&repo, "big/inner", UNTRACKED_DIR_LIMIT + 1);
+    repo.write("big/inner/local.keep", "ignored, survives a discard\n");
+    let state = get_status(&repo.open()).unwrap();
+    assert_eq!(unstaged_paths(&state), ["big/"]);
+
+    gityas_git::worktree::discard_files(&repo.open(), &state.unstaged).unwrap();
+    assert!(get_status(&repo.open()).unwrap().is_clean());
+    assert!(
+        repo.path().join("big/inner/local.keep").exists(),
+        "ignored files are kept, like git clean -d"
+    );
+    assert!(!repo.path().join("big/inner/f0.txt").exists());
+
+    fill(&repo, "big/inner", UNTRACKED_DIR_LIMIT + 1);
+    let state = get_status(&repo.open()).unwrap();
+    gityas_git::worktree::stage_files(&repo.open(), &state.unstaged).unwrap();
+    let state = get_status(&repo.open()).unwrap();
+    assert!(state.unstaged.is_empty(), "{:?}", unstaged_paths(&state));
+    assert_eq!(state.staged.len(), UNTRACKED_DIR_LIMIT + 1, "every file, ignored ones left out");
+}
+
+#[test]
+fn discarding_a_grouped_folder_removes_the_emptied_folders() {
+    let repo = TestRepo::with_commit();
+    fill(&repo, "out/a/b", UNTRACKED_DIR_LIMIT + 1);
+    repo.write("out/a/c/empty-after-discard.txt", "x\n");
+    let state = get_status(&repo.open()).unwrap();
+    assert_eq!(unstaged_paths(&state), ["out/"]);
+    gityas_git::worktree::discard_files(&repo.open(), &state.unstaged).unwrap();
+    assert!(!repo.path().join("out").exists());
+}
+
+#[test]
+fn changes_beside_a_grouped_folder_are_all_listed() {
+    let repo = TestRepo::init();
+    for f in [
+        "top.txt",
+        "gone.txt",
+        "staged_gone.txt",
+        "tracked/a.txt",
+        "tracked/b.txt",
+        "tracked/deep/c.txt",
+    ] {
+        repo.write(f, format!("{f}\n"));
+    }
+    repo.commit_all("base");
+    fill(&repo, "tracked/out", UNTRACKED_DIR_LIMIT + 1);
+    fill(&repo, "big", UNTRACKED_DIR_LIMIT + 1);
+    repo.remove("gone.txt");
+    repo.remove("tracked/a.txt");
+    repo.git(&["rm", "-q", "staged_gone.txt"]);
+    repo.git(&["rm", "-q", "--cached", "tracked/deep/c.txt"]);
+    repo.write("tracked/b.txt", "changed\n");
+    repo.write("tracked/new.txt", "new\n");
+    repo.write("new_top.txt", "new\n");
+    repo.git(&["mv", "top.txt", "tracked/moved.txt"]);
+
+    let state = get_status(&repo.open()).unwrap();
+    let grouped: Vec<String> = state
+        .unstaged
+        .iter()
+        .filter(|d| d.is_untracked_dir())
+        .map(|d| d.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(grouped, ["big/", "tracked/out/"]);
+    let ours: Vec<String> = as_porcelain(&state).into_iter().filter(|r| !r.ends_with('/')).collect();
+    let git: Vec<String> = repo
+        .porcelain()
+        .into_iter()
+        .filter(|r| !r.starts_with("?? big/") && !r.starts_with("?? tracked/out/"))
+        // `as_porcelain` keeps one row per path; the staged deletion is checked below.
+        .filter(|r| r != "D  tracked/deep/c.txt")
+        .collect();
+    assert_eq!(ours, git);
+    assert!(state.staged.contains(&delta("tracked/deep/c.txt", DeltaChange::Deleted)));
+}

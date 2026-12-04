@@ -94,8 +94,56 @@ pub(crate) fn remove_worktree_file(full: &Path) -> Result<()> {
     }
 }
 
+/// An untracked folder entry ([`Delta::is_untracked_dir`]) that holds files to act on: not a nested repository
+/// (that one is staged as a whole, like `git add`), validated, without the trailing `/`.
+fn untracked_dir(workdir: &Path, delta: &Delta) -> Result<Option<PathBuf>> {
+    if !delta.is_untracked_dir() {
+        return Ok(None);
+    }
+    let dir = PathBuf::from(delta.path.to_string_lossy().trim_end_matches('/'));
+    validate_rel_path(&dir)?;
+    if exists_no_follow(&workdir.join(&dir).join(".git"))? {
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
+/// `files` with each untracked folder entry replaced by the untracked files under it (ignored ones left out), and
+/// those folders (repository-relative).
+pub(crate) fn expand_untracked_dirs(repo: &Repository, files: &[Delta]) -> Result<(Vec<Delta>, Vec<PathBuf>)> {
+    let workdir = ensure_workdir(repo)?;
+    let mut out = Vec::with_capacity(files.len());
+    let mut dirs = Vec::new();
+    for file in files {
+        match untracked_dir(workdir, file)? {
+            Some(dir) => {
+                let inside = crate::status::get_status_paths(repo, std::slice::from_ref(&dir))?;
+                out.extend(inside.into_iter().filter(|d| d.change == DeltaChange::Untracked));
+                dirs.push(dir);
+            }
+            None => out.push(file.clone()),
+        }
+    }
+    Ok((out, dirs))
+}
+
+/// Removes the empty folders under `dir` and `dir` itself if it ends up empty (`git clean -d` after the files
+/// went). Folders that still hold something (ignored files) stay; errors are ignored for the same reason.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for item in read.flatten() {
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_dirs(&item.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// Stages the given files (see the module docs).
 pub fn stage_files(repo: &Repository, files: &[Delta]) -> Result<()> {
+    let (files, _) = expand_untracked_dirs(repo, files)?;
+    let files = files.as_slice();
     let workdir = ensure_workdir(repo)?;
     let mut index = repo.index().map_err(git_error)?;
     index.read(false).map_err(git_error)?;
@@ -138,6 +186,8 @@ pub fn unstage_files(repo: &Repository, files: &[Delta]) -> Result<()> {
 
 /// Discards working-tree changes of the given files (see the module docs).
 pub fn discard_files(repo: &Repository, files: &[Delta]) -> Result<()> {
+    let (files, dirs) = expand_untracked_dirs(repo, files)?;
+    let files = files.as_slice();
     let workdir = ensure_workdir(repo)?.to_path_buf();
     let mut index = repo.index().map_err(git_error)?;
     index.read(false).map_err(git_error)?;
@@ -152,6 +202,9 @@ pub fn discard_files(repo: &Repository, files: &[Delta]) -> Result<()> {
                 remove_worktree_file(&workdir.join(path))?;
             }
         }
+    }
+    for dir in &dirs {
+        remove_empty_dirs(&workdir.join(dir));
     }
     if restore.is_empty() {
         return Ok(());

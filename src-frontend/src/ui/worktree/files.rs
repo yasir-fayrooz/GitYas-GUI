@@ -251,7 +251,12 @@ fn file_row(
     } else if row_hovered {
         ui.painter().rect_filled(highlight, 6, p.bg_hover);
     }
-    let (glyph, color) = ui::change_icon(p, delta.change);
+    let folder = delta.is_untracked_dir();
+    let (glyph, color) = if folder {
+        (icon::FOLDER_PLUS, p.green)
+    } else {
+        ui::change_icon(p, delta.change)
+    };
     let x = rect.left() + 12.0 + depth as f32 * 14.0;
     ui.painter().text(
         egui::pos2(x, rect.center().y),
@@ -284,7 +289,15 @@ fn file_row(
             (max_w - name_rect.width() - 6.0).max(0.0),
         );
     }
-    let label = delta.display_label();
+    let label = if folder {
+        format!(
+            "{}\nUntracked folder with more than {} files, listed as one entry to keep GitYas fast.",
+            delta.display_label(),
+            gityas_core::models::UNTRACKED_DIR_LIMIT
+        )
+    } else {
+        delta.display_label()
+    };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &label));
 
     // Hover mini-button: acts on this file only.
@@ -347,7 +360,12 @@ fn context_menu(ui: &mut Ui, tab: &WorktreeTab, section: Section, list: &[&Delta
         chosen = vec![clicked.clone()];
     }
     let n = chosen.len();
-    let what = if n == 1 { "file".to_string() } else { format!("{n} files") };
+    let what = match chosen.as_slice() {
+        [one] if one.is_untracked_dir() => "folder".to_string(),
+        [_] => "file".to_string(),
+        _ if chosen.iter().any(Delta::is_untracked_dir) => format!("{n} entries"),
+        _ => format!("{n} files"),
+    };
     match section {
         Section::Conflicted => {
             if ui.button("Resolve…").clicked() {

@@ -20,6 +20,12 @@ pub enum DeltaChange {
     Unreadable,
 }
 
+/// Untracked folders holding more than this many files (not counting ignored ones) are listed as one entry
+/// ([`Delta::is_untracked_dir`]) instead of file by file, so a stray build or dependency folder (`target/`,
+/// `node_modules/`) that is not ignored costs a bounded walk instead of listing every file. Like `git status`, the entry is the outermost untracked
+/// folder: a leftover `old-app/` holding a huge `old-app/target/` is one `old-app/` entry.
+pub const UNTRACKED_DIR_LIMIT: usize = 500;
+
 /// One changed file. Paths are repository-relative.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Delta {
@@ -118,6 +124,12 @@ impl Delta {
             old_path: Some(old_path.into()),
             change,
         }
+    }
+
+    /// An untracked folder listed as one entry, named with a trailing `/`: a folder with more untracked files than
+    /// the status lists one by one, or a nested repository. Stage, discard and stash act on the files inside it.
+    pub fn is_untracked_dir(&self) -> bool {
+        self.change == DeltaChange::Untracked && self.path.as_os_str().as_encoded_bytes().ends_with(b"/")
     }
 
     /// Last path component (the old model's `file_name`). `None` only for an empty path.

@@ -37,6 +37,8 @@ pub enum DiffKind {
     /// Not valid UTF-8: `old_text`/`new_text` are empty, but hunks are present with lossily decoded lines (the UI
     /// shows an explanation and may offer them read-only).
     NonUtf8,
+    /// An untracked folder listed as one entry (see `Delta::is_untracked_dir`): too many files to diff.
+    UntrackedFolder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +106,7 @@ impl DiffKind {
             DiffKind::Binary => Some("Binary file not shown".into()),
             DiffKind::TooLarge { bytes } => Some(format!("File too large to display ({bytes} bytes)")),
             DiffKind::NonUtf8 => Some("File is not valid UTF-8 and can't be displayed".into()),
+            DiffKind::UntrackedFolder => Some("Untracked folder with too many files to list one by one".into()),
         }
     }
 }
@@ -244,7 +247,12 @@ mod tests {
     #[test]
     fn kinds_and_placeholders() {
         assert!(DiffKind::Text.is_text() && DiffKind::Text.placeholder_message().is_none());
-        for kind in [DiffKind::Binary, DiffKind::TooLarge { bytes: 10 }, DiffKind::NonUtf8] {
+        for kind in [
+            DiffKind::Binary,
+            DiffKind::TooLarge { bytes: 10 },
+            DiffKind::NonUtf8,
+            DiffKind::UntrackedFolder,
+        ] {
             assert!(!kind.is_text());
             assert!(kind.placeholder_message().is_some());
             let empty = FileDiff::without_content(kind);
@@ -283,6 +291,7 @@ mod tests {
             DiffKind::Binary,
             DiffKind::TooLarge { bytes: u64::MAX },
             DiffKind::NonUtf8,
+            DiffKind::UntrackedFolder,
         ] {
             round_trip(&FileDiff::without_content(kind));
         }

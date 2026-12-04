@@ -395,6 +395,20 @@ impl Engine {
         self.files_op(move |repo| worktree::stage_files(repo, &files)).await
     }
 
+    /// The untracked files under the repository-relative folder `dir` (ignored ones left out; a nested repository is
+    /// one `name/` entry), sorted: what an untracked folder entry ([`Delta::is_untracked_dir`]) holds.
+    pub async fn untracked_files_in(&self, dir: PathBuf) -> Result<Vec<PathBuf>> {
+        self.with_repo(move |_, _, repo| {
+            let inside = gityas_git::status::get_status_paths(repo, std::slice::from_ref(&dir))?;
+            Ok(inside
+                .into_iter()
+                .filter(|d| d.change == gityas_core::models::DeltaChange::Untracked)
+                .map(|d| d.path)
+                .collect())
+        })
+        .await
+    }
+
     pub async fn unstage_files(&self, files: Vec<Delta>) -> Result<()> {
         self.files_op(move |repo| worktree::unstage_files(repo, &files)).await
     }

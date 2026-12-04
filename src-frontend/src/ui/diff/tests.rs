@@ -856,3 +856,118 @@ fn file_history_opens_full_screen_with_its_commits_pinned_on_the_left() {
     t.harness.step();
     assert!(matches!(t.app().tab().map(|t| &t.center), Some(Center::Diff(_))));
 }
+
+/// Browser-style autoscroll: a middle click drops an anchor, the pointer's distance from it scrolls that way until
+/// the next click; holding the middle button scrolls until it is let go.
+#[test]
+fn middle_click_autoscrolls_until_the_next_click() {
+    use gityas_core::diff::{DiffLine, Hunk, HunkRef};
+    let mut t = TestApp::mock();
+    t.harness.step();
+    let lines: Vec<String> = (0..300).map(|i| format!("line {i} {}", "long text ".repeat(40))).collect();
+    let new_text = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+    let diff = FileDiff {
+        old_text: Arc::from(""),
+        new_text: Arc::from(new_text.as_str()),
+        hunks: vec![Hunk {
+            id: HunkRef {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 300,
+                content_hash: 1,
+            },
+            header: "@@ -0,0 +1,300 @@".into(),
+            lines: lines
+                .iter()
+                .enumerate()
+                .map(|(i, text)| DiffLine {
+                    origin: LineOrigin::Add,
+                    old_lineno: None,
+                    new_lineno: Some(i as u32 + 1),
+                    text: text.as_str().into(),
+                })
+                .collect(),
+        }],
+        kind: DiffKind::Text,
+        old_mode: None,
+        new_mode: Some(0o100644),
+    };
+    let request = DiffRequest {
+        target: DiffTarget::WorkingTree { staged: false },
+        file: Delta::new("big.txt", DeltaChange::Untracked),
+    };
+    inject(&mut t, request, diff);
+    t.app().tab_mut().unwrap().diff.mode_override = Some(DiffViewMode::Inline);
+    t.harness.run_steps(3);
+    assert_eq!((diff_tab(&mut t).top_row, diff_tab(&mut t).h_offset), (0, 0.0));
+
+    let middle = |t: &mut TestApp, pos, pressed| {
+        t.harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        t.harness.step();
+    };
+    let moved = |t: &mut TestApp, pos| {
+        t.harness.event(egui::Event::PointerMoved(pos));
+        t.harness.step();
+    };
+    let at = |t: &mut TestApp| {
+        let d = diff_tab(t);
+        (d.top_row, d.h_offset)
+    };
+    let anchor = egui::pos2(500.0, 400.0);
+
+    // Click: nothing moves while the pointer stays on the anchor.
+    moved(&mut t, anchor);
+    middle(&mut t, anchor, true);
+    middle(&mut t, anchor, false);
+    t.harness.run_steps(5);
+    assert_eq!(at(&mut t), (0, 0.0), "still inside the dead zone");
+    // Below and to the right of the anchor scrolls down and right, and keeps going.
+    moved(&mut t, anchor + egui::vec2(120.0, 150.0));
+    t.harness.run_steps(10);
+    let first = at(&mut t);
+    t.harness.run_steps(10);
+    let second = at(&mut t);
+    assert!(first.0 > 0 && first.1 > 0.0, "scrolling down and right: {first:?}");
+    assert!(
+        second.0 > first.0 && second.1 > first.1,
+        "still scrolling: {first:?} then {second:?}"
+    );
+    assert!(diff_tab(&mut t).selection.is_none(), "autoscroll selects no text");
+    // The next click stops it.
+    middle(&mut t, anchor + egui::vec2(120.0, 150.0), true);
+    middle(&mut t, anchor + egui::vec2(120.0, 150.0), false);
+    let stopped = at(&mut t);
+    t.harness.run_steps(10);
+    assert_eq!(at(&mut t), stopped, "stopped");
+
+    // Above the anchor scrolls back up.
+    moved(&mut t, anchor);
+    middle(&mut t, anchor, true);
+    middle(&mut t, anchor, false);
+    moved(&mut t, anchor + egui::vec2(0.0, -300.0));
+    t.harness.run_steps(60);
+    assert_eq!(at(&mut t).0, 0, "back at the top");
+    t.harness.key_press(egui::Key::Escape);
+    t.harness.step();
+    let stopped = at(&mut t);
+    moved(&mut t, anchor + egui::vec2(0.0, 300.0));
+    t.harness.run_steps(5);
+    assert_eq!(at(&mut t), stopped, "Esc stops it");
+
+    // Hold and move: scrolls while held, stops when let go.
+    moved(&mut t, anchor);
+    middle(&mut t, anchor, true);
+    moved(&mut t, anchor + egui::vec2(0.0, 200.0));
+    t.harness.run_steps(10);
+    assert!(at(&mut t).0 > stopped.0, "scrolls while held");
+    middle(&mut t, anchor + egui::vec2(0.0, 200.0), false);
+    let released = at(&mut t);
+    t.harness.run_steps(10);
+    assert_eq!(at(&mut t), released, "letting go stops it");
+}
