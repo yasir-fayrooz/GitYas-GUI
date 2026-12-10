@@ -73,6 +73,19 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <img src="src-frontend/tests/snapshots/preview_image_difference.png" alt="An image diff in Difference mode: the pixels that changed between two versions of a sprite lit up in pink and outlined"><br>
+      <b>See what changed in an image.</b> Compare two versions 2-up, swipe between them, fade one over the other, or
+      light up exactly the pixels that changed. PNG, JPEG, PSD, TGA, DDS, EXR, SVG and more, plus the thumbnails
+      saved in Blender and Unreal files. Pixel art stays sharp when you zoom.
+    </td>
+    <td width="50%" valign="top">
+      <img src="src-frontend/tests/snapshots/preview_markdown.png" alt="A Markdown file rendered before and after, side by side, with headings, a list, a table and a code block"><br>
+      <b>Read Markdown as it renders.</b> README and docs changes open as the rendered page, before, after or side by
+      side. SVG and Markdown switch to the code diff with one click.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <img src="src-frontend/tests/snapshots/merge_layout_three_columns.png" alt="Merge conflict editor with ours, the result and theirs in three columns"><br>
       <b>A merge editor you can rearrange.</b> Six layouts, from three columns to fully stacked. Drag a pane onto
       another to split or swap them, pick lines from either side, and edit the result directly.
@@ -130,6 +143,10 @@ One line each here. Release notes for every version are in the [changelog](CHANG
 ### Diffs
 
 - Hunk, inline and side-by-side views with syntax highlighting
+- Image diffs: 2-up, swipe, onion skin, and a difference view that lights up the changed pixels, with zoom and pan.
+  PNG, JPEG, GIF, BMP, WebP, TIFF, TGA, ICO, QOI, PNM, DDS (BC1 to BC7), OpenEXR and HDR, Photoshop PSD, SVG, Krita and
+  OpenRaster, and the saved thumbnails of Blender `.blend` and Unreal `.uasset` / `.umap` files
+- Rendered Markdown, before, after or side by side; SVG and Markdown switch between the preview and the code diff
 - Word-level highlights inside changed lines
 - Select diff text and copy it with or without the added or removed lines
 - A file's history (renames followed) and blame in a full-screen view, with every version pinned on the left

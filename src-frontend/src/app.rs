@@ -233,6 +233,8 @@ pub struct Launch {
 impl GitYasApp {
     pub fn new(ctx: &egui::Context, launch: Launch) -> Self {
         theme::install(ctx);
+        // Images in rendered Markdown previews (`file://` paths in the working tree; nothing is fetched online).
+        egui_extras::install_image_loaders(ctx);
         // Real launches only (tests and `--mock` have no profiles): tests must not take system-wide shortcuts.
         let global_shortcut = if launch.profiles.is_some() {
             ui::speed::keys::GlobalShortcut::install(ctx)

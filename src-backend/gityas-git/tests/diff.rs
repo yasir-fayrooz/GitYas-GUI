@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use diff_support::{git, git_ok};
 use gityas_core::GitYasError;
-use gityas_core::diff::{DiffKind, DiffTarget, FileDiff, LineOrigin};
+use gityas_core::diff::{DiffKind, DiffTarget, FileDiff, LineOrigin, SideContent};
 use gityas_core::models::{Delta, DeltaChange};
 use gityas_git::convert::oid_from_git;
-use gityas_git::diff::{DiffConfig, NO_NEWLINE_MARKER, get_file_diff};
+use gityas_git::diff::{DiffConfig, NO_NEWLINE_MARKER, get_file_diff, get_file_sides};
 
 struct Repo {
     dir: tempfile::TempDir,
@@ -671,4 +671,65 @@ fn linked_worktree_and_detached_head() {
         &DiffConfig::default(),
     );
     assert!(matches!(main, Err(GitYasError::NotFound(_))));
+}
+
+/// Binary bytes with a NUL, so git treats the file as binary.
+const PNG_A: &[u8] = b"\x89PNG\0\0IHDR-a";
+const PNG_B: &[u8] = b"\x89PNG\0\0IHDR-bb";
+
+fn bytes(side: &SideContent) -> Option<&[u8]> {
+    side.bytes().map(|b| &b[..])
+}
+
+#[test]
+fn file_sides_are_the_raw_bytes_of_every_target() {
+    let r = Repo::new();
+    r.write("img.png", PNG_A);
+    let first = r.commit_all("add");
+    r.write("img.png", PNG_B);
+    let second = r.commit_all("change");
+    let file = delta("img.png", DeltaChange::Modified);
+
+    // Root commit: no old side.
+    let sides = get_file_sides(
+        &r.open(),
+        &DiffTarget::Commit(oid_from_git(first).unwrap()),
+        &delta("img.png", DeltaChange::Added),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(sides.old, SideContent::Missing);
+    assert_eq!(bytes(&sides.new), Some(PNG_A));
+
+    let sides = get_file_sides(&r.open(), &DiffTarget::Commit(oid_from_git(second).unwrap()), &file, u64::MAX).unwrap();
+    assert_eq!((bytes(&sides.old), bytes(&sides.new)), (Some(PNG_A), Some(PNG_B)));
+
+    // Working tree (read from disk) and index.
+    r.write("img.png", PNG_A);
+    let sides = get_file_sides(&r.open(), &wt(false), &file, u64::MAX).unwrap();
+    assert_eq!((bytes(&sides.old), bytes(&sides.new)), (Some(PNG_B), Some(PNG_A)));
+    r.git(&["add", "img.png"]);
+    let sides = get_file_sides(&r.open(), &wt(true), &file, u64::MAX).unwrap();
+    assert_eq!((bytes(&sides.old), bytes(&sides.new)), (Some(PNG_B), Some(PNG_A)));
+
+    // The cap is checked per side, before reading.
+    let sides = get_file_sides(&r.open(), &wt(true), &file, 4).unwrap();
+    assert_eq!(sides.old, SideContent::TooLarge { bytes: PNG_B.len() as u64 });
+
+    // Untracked and deleted files have one side.
+    r.write("new.svg", "<svg/>");
+    let sides = get_file_sides(&r.open(), &wt(false), &delta("new.svg", DeltaChange::Untracked), u64::MAX).unwrap();
+    assert_eq!((sides.old.exists(), bytes(&sides.new)), (false, Some(&b"<svg/>"[..])));
+    r.git(&["rm", "-q", "--cached", "img.png"]);
+    let sides = get_file_sides(&r.open(), &wt(true), &delta("img.png", DeltaChange::Deleted), u64::MAX).unwrap();
+    assert_eq!((bytes(&sides.old), sides.new.exists()), (Some(PNG_B), false));
+
+    // A path without changes is NotFound, like the diff.
+    let err = get_file_sides(
+        &r.open(),
+        &DiffTarget::Commit(oid_from_git(second).unwrap()),
+        &delta("other.png", DeltaChange::Modified),
+        u64::MAX,
+    );
+    assert!(matches!(err, Err(GitYasError::NotFound(_))));
 }

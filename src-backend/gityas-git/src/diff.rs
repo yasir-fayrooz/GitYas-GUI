@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use git2::{Delta as GitDelta, DiffDelta, DiffOptions, FileMode, Repository};
-use gityas_core::diff::{DiffKind, DiffLine, DiffTarget, FileDiff, Hunk, HunkRef, LineOrigin};
+use gityas_core::diff::{DiffKind, DiffLine, DiffTarget, FileDiff, FileSides, Hunk, HunkRef, LineOrigin, SideContent};
 use gityas_core::models::{Delta, DeltaChange};
 use gityas_core::{GitYasError, Result};
 
@@ -87,14 +87,61 @@ fn empty_diff(kind: DiffKind) -> FileDiff {
 /// built; the UI should refresh), `InvalidInput` for conflicted paths (use `merge::get_merge_conflict`) and for
 /// working-tree targets in a bare repository.
 pub fn get_file_diff(repo: &Repository, target: &DiffTarget, delta: &Delta, config: &DiffConfig) -> Result<FileDiff> {
+    if delta.is_untracked_dir() && matches!(target, DiffTarget::WorkingTree { .. }) && delta.change != DeltaChange::Conflicted {
+        return Ok(FileDiff::without_content(DiffKind::UntrackedFolder));
+    }
+    let located = locate(repo, target, delta)?;
+    let git_delta = located.delta()?;
+    let (old_mode, new_mode) = (side_mode(&git_delta.old_file()), side_mode(&git_delta.new_file()));
+    let mut out = file_diff_of(repo, &located.diff, located.idx, &git_delta, located.workdir_new_side, config)?;
+    out.old_mode = old_mode;
+    out.new_mode = new_mode;
+    Ok(out)
+}
+
+/// The raw bytes of both sides of one file of a diff (the same sides [`get_file_diff`] compares), for viewers
+/// that decode the file themselves: images, rendered Markdown / HTML / SVG. A side larger than `max_bytes` is
+/// [`SideContent::TooLarge`] and is not read; submodules and symlinks are [`SideContent::Missing`].
+///
+/// The working-tree side is the file on disk as it is (no clean filters), the other sides are blobs.
+/// Errors are those of [`get_file_diff`]; untracked folders are `InvalidInput`.
+pub fn get_file_sides(repo: &Repository, target: &DiffTarget, delta: &Delta, max_bytes: u64) -> Result<FileSides> {
+    if delta.is_untracked_dir() && matches!(target, DiffTarget::WorkingTree { .. }) {
+        return Err(GitYasError::InvalidInput("an untracked folder has no contents to show".into()));
+    }
+    let located = locate(repo, target, delta)?;
+    let git_delta = located.delta()?;
+    let workdir = located.workdir_new_side.then(|| repo.workdir()).flatten();
+    Ok(FileSides {
+        old: side_content(repo, &git_delta, Side::Old, None, max_bytes)?,
+        new: side_content(repo, &git_delta, Side::New, workdir, max_bytes)?,
+    })
+}
+
+/// The diff holding one file's change, and where that change is in it.
+struct Located<'r> {
+    diff: git2::Diff<'r>,
+    idx: usize,
+    /// The new side is the working tree (read from disk, not the object database).
+    workdir_new_side: bool,
+}
+
+impl Located<'_> {
+    fn delta(&self) -> Result<DiffDelta<'_>> {
+        self.diff
+            .get_delta(self.idx)
+            .ok_or_else(|| GitYasError::NotFound("no changes for this file".into()))
+    }
+}
+
+/// Diffs `target` limited to `delta`'s paths and finds its delta. Errors: `NotFound` if the target has no change
+/// for that path, `InvalidInput` for conflicted paths and for working-tree targets in a bare repository.
+fn locate<'r>(repo: &'r Repository, target: &DiffTarget, delta: &Delta) -> Result<Located<'r>> {
     if delta.change == DeltaChange::Conflicted {
         return Err(GitYasError::InvalidInput(format!(
             "{} is in conflict; open it in the merge editor",
             delta.path.display()
         )));
-    }
-    if delta.is_untracked_dir() && matches!(target, DiffTarget::WorkingTree { .. }) {
-        return Ok(FileDiff::without_content(DiffKind::UntrackedFolder));
     }
     let want_new = repo_path_bytes(&delta.path)?;
     let want_old = delta.old_path.as_deref().map(repo_path_bytes).transpose()?;
@@ -174,21 +221,49 @@ pub fn get_file_diff(repo: &Repository, target: &DiffTarget, delta: &Delta, conf
     }
     let idx = find_delta(&diff, &want_new, want_old.as_deref())
         .ok_or_else(|| GitYasError::NotFound(format!("no changes for {} in this diff", delta.path.display())))?;
-    let git_delta = diff
+    let status = diff
         .get_delta(idx)
-        .ok_or_else(|| GitYasError::NotFound(format!("no changes for {}", delta.path.display())))?;
-    if git_delta.status() == GitDelta::Conflicted {
+        .ok_or_else(|| GitYasError::NotFound(format!("no changes for {}", delta.path.display())))?
+        .status();
+    if status == GitDelta::Conflicted {
         return Err(GitYasError::InvalidInput(format!(
             "{} is in conflict; open it in the merge editor",
             delta.path.display()
         )));
     }
+    Ok(Located {
+        diff,
+        idx,
+        workdir_new_side,
+    })
+}
 
-    let (old_mode, new_mode) = (side_mode(&git_delta.old_file()), side_mode(&git_delta.new_file()));
-    let mut out = file_diff_of(repo, &diff, idx, &git_delta, workdir_new_side, config)?;
-    out.old_mode = old_mode;
-    out.new_mode = new_mode;
-    Ok(out)
+/// One side's bytes: from `workdir` when given (the working-tree side), else the blob.
+fn side_content(repo: &Repository, delta: &DiffDelta<'_>, side: Side, workdir: Option<&Path>, max_bytes: u64) -> Result<SideContent> {
+    let file = match side {
+        Side::Old => delta.old_file(),
+        Side::New => delta.new_file(),
+    };
+    if !file.exists() || matches!(file.mode(), FileMode::Commit | FileMode::Link) {
+        return Ok(SideContent::Missing);
+    }
+    let size = side_size(repo, delta, side, workdir)?;
+    if size > max_bytes {
+        return Ok(SideContent::TooLarge { bytes: size });
+    }
+    if let Some(workdir) = workdir {
+        let path = file.path().ok_or_else(|| GitYasError::Git("diff entry without a path".into()))?;
+        return match std::fs::read(workdir.join(path)) {
+            Ok(bytes) => Ok(SideContent::Bytes(Arc::from(bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SideContent::Missing),
+            Err(e) => Err(e.into()),
+        };
+    }
+    if file.id().is_zero() {
+        return Ok(SideContent::Missing);
+    }
+    let blob = repo.find_blob(file.id()).map_err(git_error)?;
+    Ok(SideContent::Bytes(Arc::from(blob.content())))
 }
 
 /// Index → working tree diff limited to `paths` (repository-relative, as bytes); `options` builds the options

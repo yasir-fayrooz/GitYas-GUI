@@ -11,6 +11,7 @@ mod graph;
 mod mock;
 mod notify;
 mod platform_ui;
+mod preview;
 mod store;
 mod syntax;
 #[cfg(test)]

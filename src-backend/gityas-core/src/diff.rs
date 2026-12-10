@@ -93,6 +93,39 @@ pub struct DiffLine {
     pub text: String,
 }
 
+/// One side of a change as raw bytes, for viewers that decode the file themselves (images, rendered documents).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideContent {
+    /// The side does not exist (added / deleted file), or is not a regular file (submodule, symlink).
+    Missing,
+    Bytes(Arc<[u8]>),
+    /// Over the size cap that was asked for; nothing was loaded.
+    TooLarge {
+        bytes: u64,
+    },
+}
+
+impl SideContent {
+    pub fn bytes(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            SideContent::Bytes(bytes) => Some(bytes),
+            SideContent::Missing | SideContent::TooLarge { .. } => None,
+        }
+    }
+
+    pub fn exists(&self) -> bool {
+        !matches!(self, SideContent::Missing)
+    }
+}
+
+/// The old and new versions of one file of a diff, exactly as stored (the same sides `FileDiff` compares).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSides {
+    pub old: SideContent,
+    pub new: SideContent,
+}
+
 impl DiffKind {
     /// Only `Text` diffs have lines to show and hunks to stage.
     pub fn is_text(self) -> bool {
@@ -309,6 +342,11 @@ mod tests {
         );
         assert_eq!(round_trip(&DiffKind::NonUtf8), r#""non_utf8""#);
         assert_eq!(round_trip(&LineOrigin::NoNewlineAtEof), r#""no_newline_at_eof""#);
+        round_trip(&FileSides {
+            old: SideContent::Missing,
+            new: SideContent::Bytes(Arc::from(&b"\x89PNG"[..])),
+        });
+        round_trip(&SideContent::TooLarge { bytes: 9 });
         // u64 hashes above i64::MAX survive JSON.
         assert!(round_trip(&hunk_ref(u64::MAX)).contains("18446744073709551615"));
     }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["src-frontend", "src-backend/gityas-*"]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.3.0"
 edition = "2024"
 authors = ["Yasir Fayrooz"]
 license = "MIT"
@@ -108,6 +108,21 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication", "NSScreen", "NSWorkspace"] }
 # CHANGELOG.md, compiled in and rendered in the What's new dialog.
 pulldown-cmark = { version = "0.13", default-features = false }
+
+# Image and document viewer (diff viewer previews). `image` decodes the common formats (EXR / HDR are tone mapped),
+# `psd` Photoshop composites, `resvg` SVG, `ddsfile` + `texture2ddecoder` DDS textures (BC1-BC7). Krita / OpenRaster
+# files are zip archives with a merged PNG (`zip`); Blender files keep a thumbnail that may be gzip or zstd compressed
+# (`flate2`, `ruzstd`). Markdown is rendered with `egui_commonmark` (HTML has no preview: no web view).
+image = { version = "0.25", default-features = false, features = ["bmp", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+psd = { version = "0.3", default-features = false }
+resvg = "0.45"
+ddsfile = "0.5"
+texture2ddecoder = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+ruzstd = "0.9"
+egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting", "load-images", "svg"] }
+egui_extras = { version = "0.36", default-features = false, features = ["image", "file", "svg"] }
 
 # Syntax highlighting (diff viewer, merge editor): tree-sitter grammars + their highlight queries, with
 # bat's Sublime syntaxes (two-face / syntect, pure-Rust regex) as the fallback for languages without a grammar here.

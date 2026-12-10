@@ -99,6 +99,16 @@ tree-sitter-zig.workspace = true
 syntect.workspace = true
 two-face.workspace = true
 global-hotkey.workspace = true
+image.workspace = true
+psd.workspace = true
+resvg.workspace = true
+ddsfile.workspace = true
+texture2ddecoder.workspace = true
+zip.workspace = true
+flate2.workspace = true
+ruzstd.workspace = true
+egui_commonmark.workspace = true
+egui_extras.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag.workspace = true

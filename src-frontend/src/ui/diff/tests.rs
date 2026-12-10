@@ -42,6 +42,30 @@ fn open_and_load(t: &mut TestApp, request: DiffRequest) {
     t.harness.step();
 }
 
+/// Switches a previewable file (Markdown, SVG) from its preview to the text diff.
+fn show_code(t: &mut TestApp) {
+    t.harness.get_by_label("Code").click();
+    t.settle();
+    assert!(diff_tab(t).show_code);
+}
+
+/// Waits until the preview of the open file has loaded.
+fn preview_loaded(t: &mut TestApp) {
+    t.settle_until("preview loaded", |app| {
+        app.tab()
+            .is_some_and(|tab| !tab.diff.preview.loading && (tab.diff.preview.content.is_some() || tab.diff.preview.error.is_some()))
+    });
+    t.settle();
+}
+
+fn png(pixels: &[[u8; 4]], width: u32) -> Vec<u8> {
+    let height = pixels.len() as u32 / width;
+    let img = image::RgbaImage::from_raw(width, height, pixels.concat()).unwrap();
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
 fn loaded_diff(t: &mut TestApp) -> Arc<FileDiff> {
     diff_tab(t)
         .diff()
@@ -289,6 +313,7 @@ fn commit_diff_is_read_only() {
     );
     let diff = loaded_diff(&mut t);
     assert_eq!(diff.hunks.len(), 1);
+    show_code(&mut t);
     for label in ["Stage hunk", "Discard hunk…", "Unstage hunk", "Stage file", "Unstage file"] {
         assert!(t.harness.query_by_label(label).is_none(), "{label} on a commit diff");
     }
@@ -369,6 +394,7 @@ fn mode_only_change_shows_the_mode_line() {
     open_and_load(&mut t, unstaged("README.md", DeltaChange::Modified));
     let diff = loaded_diff(&mut t);
     assert!(diff.mode_changed() && !diff.has_hunks());
+    show_code(&mut t);
     t.harness.get_by_label("File mode changed 100644 → 100755");
     assert!(t.harness.query_by_label("No file changes").is_none());
 }
@@ -970,4 +996,196 @@ fn middle_click_autoscrolls_until_the_next_click() {
     let released = at(&mut t);
     t.harness.run_steps(10);
     assert_eq!(at(&mut t), released, "letting go stops it");
+}
+
+#[test]
+fn image_diff_compares_both_versions() {
+    let mut t = TestApp::engine();
+    let (dir, repo) = temp_repo();
+    let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+    std::fs::write(dir.path().join("sprite.png"), png(&[black, black, black, black], 2)).unwrap();
+    commit_all(&repo, "sprite");
+    t.add_and_open(dir.path());
+    std::fs::write(dir.path().join("sprite.png"), png(&[black, white, black, black], 2)).unwrap();
+    refresh(&mut t);
+    t.settle_until("listed", |app| app.store.repo.as_ref().is_some_and(|r| r.has_wip()));
+    open_and_load(&mut t, unstaged("sprite.png", DeltaChange::Modified));
+    assert_eq!(loaded_diff(&mut t).kind, DiffKind::Binary);
+    preview_loaded(&mut t);
+
+    // An image has no code view: the compare modes replace the diff and its Hunk / Inline / Split modes.
+    assert!(t.harness.query_by_label("Binary file not shown").is_none());
+    assert!(t.harness.query_by_label("Code").is_none());
+    assert!(t.harness.query_by_label("Hunk").is_none());
+    for label in ["2-up", "Swipe", "Onion skin", "Difference"] {
+        t.harness.get_by_label(label);
+    }
+    t.harness.get_by_label("Difference").click();
+    t.settle();
+    assert_eq!(diff_tab(&mut t).preview.mode, preview::CompareMode::Difference);
+    t.harness.get_by_label("1 of 4 pixels changed (25.00 %)");
+    t.harness.get_by_label("Swipe").click();
+    t.settle();
+    t.harness.get_by_label("Before");
+    t.harness.get_by_label("After");
+
+    // An added image shows on its own.
+    std::fs::write(dir.path().join("new.png"), png(&[white], 1)).unwrap();
+    refresh(&mut t);
+    open_and_load(&mut t, unstaged("new.png", DeltaChange::Untracked));
+    preview_loaded(&mut t);
+    t.harness.get_by_label("Added");
+    assert!(t.harness.query_by_label("Swipe").is_none());
+}
+
+#[test]
+fn markdown_previews_and_switches_to_code() {
+    let mut t = TestApp::engine();
+    let (dir, repo) = temp_repo();
+    write_file(
+        &repo,
+        "docs/guide.md",
+        "# Guide
+
+Old text
+",
+    );
+    commit_all(&repo, "guide");
+    t.add_and_open(dir.path());
+    write_file(
+        &repo,
+        "docs/guide.md",
+        "# Guide
+
+New **bold** text
+",
+    );
+    refresh(&mut t);
+    t.settle_until("listed", |app| app.store.repo.as_ref().is_some_and(|r| r.has_wip()));
+    open_and_load(&mut t, unstaged("docs/guide.md", DeltaChange::Modified));
+    preview_loaded(&mut t);
+    // Rendered: the heading and text, not the Markdown source.
+    t.harness.get_by_label("Guide");
+    assert!(t.harness.query_by_label("# Guide").is_none());
+    t.harness.get_by_label("Side by side").click();
+    t.settle();
+    assert_eq!(diff_tab(&mut t).preview.doc_side, preview::DocSide::Both);
+
+    show_code(&mut t);
+    t.harness.get_by_label("Hunk");
+    assert!(diff_tab(&mut t).built.is_some());
+    // The choice sticks for the next file.
+    t.harness.get_by_label("Preview").click();
+    t.settle();
+    assert!(!diff_tab(&mut t).show_code);
+}
+
+/// A 32×32 pixel-art sprite; `variant` 2 adds a highlight and an outline.
+fn sprite(variant: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+        let (dx, dy) = (x as i32 - 16, y as i32 - 16);
+        let d = dx * dx + dy * dy;
+        if d < 140 {
+            if variant == 2 && (19..23).contains(&x) && (10..14).contains(&y) {
+                image::Rgba([255, 230, 60, 255])
+            } else if y < 14 {
+                image::Rgba([70, 140, 230, 255])
+            } else {
+                image::Rgba([40, 90, 180, 255])
+            }
+        } else if variant == 2 && d < 170 {
+            image::Rgba([20, 20, 40, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    });
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn snapshot_previews() {
+    let mut t = TestApp::mock_gpu();
+    t.harness.step();
+    let request = DiffRequest {
+        target: DiffTarget::WorkingTree { staged: true },
+        file: Delta::new("assets/hero.png", DeltaChange::Modified),
+    };
+    inject(&mut t, request.clone(), FileDiff::without_content(DiffKind::Binary));
+    let (old, new) = (sprite(1), sprite(2));
+    preview::inject(&mut t.app().tab_mut().unwrap().diff.preview, &request, Some(&old), Some(&new));
+    for (mode, name) in [
+        (preview::CompareMode::TwoUp, "preview_image_2up"),
+        (preview::CompareMode::Swipe, "preview_image_swipe"),
+        (preview::CompareMode::Onion, "preview_image_onion"),
+        (preview::CompareMode::Difference, "preview_image_difference"),
+    ] {
+        t.app().tab_mut().unwrap().diff.preview.mode = mode;
+        t.harness.step();
+        t.harness.step();
+        t.snapshot(name);
+    }
+
+    let request = DiffRequest {
+        target: DiffTarget::WorkingTree { staged: true },
+        file: Delta::new("docs/README.md", DeltaChange::Modified),
+    };
+    let doc = |extra: &str| {
+        format!(
+            "# GitYas
+
+A fast, native Git GUI. {extra}
+
+- Speed mode
+- Image diffs
+
+| Format | Preview |
+|---|---|
+| PNG | yes |
+
+```rust
+fn main() {{
+    println!(\"hi\");
+}}
+```
+"
+        )
+    };
+    inject(&mut t, request.clone(), FileDiff::without_content(DiffKind::Text));
+    let (old, new) = (doc(""), doc("Now with **rendered Markdown**."));
+    let pv = &mut t.app().tab_mut().unwrap().diff.preview;
+    preview::inject(pv, &request, Some(old.as_bytes()), Some(new.as_bytes()));
+    pv.doc_side = preview::DocSide::Both;
+    t.harness.step();
+    t.harness.step();
+    t.snapshot("preview_markdown");
+}
+
+#[test]
+fn html_is_a_code_diff_only() {
+    let mut t = TestApp::engine();
+    let (dir, repo) = temp_repo();
+    write_file(
+        &repo,
+        "index.html",
+        "<h1>Old</h1>
+",
+    );
+    commit_all(&repo, "page");
+    t.add_and_open(dir.path());
+    write_file(
+        &repo,
+        "index.html",
+        "<h1>New</h1>
+",
+    );
+    refresh(&mut t);
+    t.settle_until("listed", |app| app.store.repo.as_ref().is_some_and(|r| r.has_wip()));
+    open_and_load(&mut t, unstaged("index.html", DeltaChange::Modified));
+    assert!(t.harness.query_by_label("Preview").is_none());
+    assert!(t.harness.query_by_label("Code").is_none());
+    t.harness.get_by_label("Hunk");
+    assert!(diff_tab(&mut t).preview.content.is_none());
 }

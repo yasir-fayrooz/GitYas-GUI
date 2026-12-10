@@ -12,6 +12,21 @@ How to write it:
   [links](https://example.com) and code blocks.
 - Write for users, not for the commit log: what they can now do, what behaves differently, what is fixed.
 
+## [1.3.0] - 2026-12-10
+
+### Added
+
+- **Image diffs.** Changed images now show as pictures instead of "Binary file not shown". Compare the two versions
+  **2-up** (side by side), with a **Swipe** divider you drag across, as an **Onion skin** that fades one over the
+  other, or as a **Difference** view that lights up every pixel that changed and outlines the changed area. Scroll to
+  zoom at the pointer, drag to pan, and double-click to switch between fit and 100 %. Pixel art stays sharp when
+  zoomed. Works for PNG, JPEG, GIF, BMP, WebP, TIFF, TGA, ICO, QOI, PNM, DDS (BC1-BC7), OpenEXR and HDR (tone mapped),
+  Photoshop PSD, SVG, Krita and OpenRaster, and the saved thumbnails of Blender `.blend` and Unreal `.uasset` /
+  `.umap` files.
+- **Rendered Markdown.** `.md` files open as the rendered document, before, after or side by side.
+- **Preview / Code toggle** for files that are both: SVG and Markdown. Switch to **Code** for the usual text
+  diff; GitYas remembers your choice for the next file.
+
 ## [1.2.1] - 2026-12-04
 
 ### Added

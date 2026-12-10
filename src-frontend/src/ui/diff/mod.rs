@@ -6,11 +6,14 @@
 //! * [`rows`]: reusable painter primitives (gutters, virtualised monospace rows, horizontal offset).
 //! * [`file_tools`]: the full-screen file history view (the header's History / Blame buttons), which shows its
 //!   selected commit's diff with this viewer.
+//! * [`preview`]: images (compare two versions) and rendered Markdown, instead of the text diff; files with a text
+//!   form (SVG, Markdown) switch between Preview and Code in the header.
 //! * this file: per-tab state ([`DiffTab`]), data flow (fetch on request change, re-fetch on `GitFilesChanged`
 //!   for working-tree targets), header, guards, hunk / file actions, keyboard.
 
 pub(crate) mod diff_model;
 pub(crate) mod file_tools;
+pub(crate) mod preview;
 pub(crate) mod rows;
 pub(crate) mod word_diff;
 
@@ -30,6 +33,7 @@ use self::word_diff::IntraLine;
 use crate::app::{Center, DiffRequest, GitYasApp};
 use crate::bridge::TaskKey;
 use crate::dialogs::Confirm;
+use crate::preview::PreviewKind;
 use crate::syntax::HighlightedText;
 use crate::theme::{self, Palette};
 use crate::ui::worktree::{self, model::Section};
@@ -269,6 +273,10 @@ pub struct DiffTab {
     pub selection: Option<TextSelection>,
     /// A drag-select is in progress (primary button held after pressing on a line).
     dragging: bool,
+    /// Image / document preview of the file (when it has one).
+    pub preview: preview::PreviewTab,
+    /// Files with both a preview and a text form (SVG, Markdown) show the text diff. Kept from file to file.
+    pub show_code: bool,
 }
 
 impl DiffTab {
@@ -278,6 +286,8 @@ impl DiffTab {
             generation: self.generation,
             mode_override: self.mode_override,
             fold: self.fold,
+            show_code: self.show_code,
+            preview: std::mem::take(&mut self.preview),
             ..DiffTab::default()
         };
     }
@@ -296,6 +306,11 @@ impl DiffTab {
         if self.focused_hunk.is_some_and(|h| self.diff().is_none_or(|d| h >= d.hunks.len())) {
             self.focused_hunk = None;
         }
+    }
+
+    /// The preview is shown instead of the text diff for `file`.
+    fn previewing(&self, file: &Delta) -> Option<PreviewKind> {
+        PreviewKind::of(&file.path).filter(|k| !k.has_code() || !self.show_code)
     }
 
     /// The mode this tab shows (`NonUtf8` diffs have no full sides: always Hunk).
@@ -435,6 +450,7 @@ fn fetch(app: &mut GitYasApp, request: DiffRequest) {
     d.loading = true;
     let generation = d.generation;
     let limit = d.limit;
+    preview::fetch(app, &request);
     let DiffRequest { target, file } = request;
     let delta = file.clone();
     app.bridge.run(
@@ -528,6 +544,9 @@ enum Act {
     JumpHunk {
         forward: bool,
     },
+    Preview(preview::PreviewAct),
+    /// Preview / Code toggle.
+    ShowCode(bool),
 }
 
 fn persist_mode(app: &mut GitYasApp, mode: DiffViewMode) {
@@ -737,6 +756,12 @@ fn apply(app: &mut GitYasApp, ctx: &egui::Context, request: &DiffRequest, act: A
                 ctx.copy_text(text);
             }
         }
+        Act::Preview(act) => preview::apply(app, request, act),
+        Act::ShowCode(code) => {
+            if let Some(tab) = app.tab_mut() {
+                tab.diff.show_code = code;
+            }
+        }
         Act::JumpHunk { forward } => {
             if let Some(tab) = app.tab_mut() {
                 let d = &mut tab.diff;
@@ -906,7 +931,17 @@ fn show(ui: &mut Ui, app: &mut GitYasApp, request: &DiffRequest, embedded: bool)
     };
     if needs_fetch {
         fetch(app, request.clone());
+    } else {
+        preview::ensure(app, request);
     }
+    // Relative links and images of a rendered document resolve in the working tree (only that version is on disk).
+    let base_uri = match request.target {
+        DiffTarget::WorkingTree { staged: false } => app
+            .store
+            .active_repository()
+            .map(|r| preview::base_uri(&r.path, &request.file.path)),
+        _ => None,
+    };
 
     let p = theme::pal(ui);
     let settings_mode = app.store.settings.diff_view_mode;
@@ -923,7 +958,14 @@ fn show(ui: &mut Ui, app: &mut GitYasApp, request: &DiffRequest, embedded: bool)
             let d = &mut tab.diff;
             let mode = d.effective_mode(settings_mode);
             header(ui, p, request, d, mode, busy_file, embedded, &mut acts);
-            body(ui, p, request, d, mode, busy_hunk, &mut acts);
+            match d.previewing(&request.file) {
+                Some(_) if !d.gone && d.error.is_none() => {
+                    let mut preview_acts = Vec::new();
+                    preview::body(ui, p, &mut d.preview, base_uri.as_deref(), &mut preview_acts);
+                    acts.extend(preview_acts.into_iter().map(Act::Preview));
+                }
+                _ => body(ui, p, request, d, mode, busy_hunk, &mut acts),
+            }
         });
 
     if keys_free {
@@ -1008,8 +1050,19 @@ fn header(
                     }
                 }
                 ui.add_space(8.0);
-                mode_toggle(ui, d, mode, acts);
-                if matches!(mode, DiffViewMode::Inline | DiffViewMode::Split) && d.diff().is_some_and(|f| f.kind.is_text()) {
+                let kind = PreviewKind::of(&file.path);
+                let previewing = d.previewing(file).is_some();
+                if !previewing {
+                    mode_toggle(ui, d, mode, acts);
+                }
+                if kind.is_some_and(PreviewKind::has_code) {
+                    ui.add_space(8.0);
+                    preview_toggle(ui, previewing, acts);
+                }
+                if d.preview.loading && previewing && d.preview.content.is_some() {
+                    ui.add(egui::Spinner::new().size(12.0));
+                }
+                if !previewing && matches!(mode, DiffViewMode::Inline | DiffViewMode::Split) && d.diff().is_some_and(|f| f.kind.is_text()) {
                     let mut fold = d.fold;
                     if ui
                         .checkbox(&mut fold, "Collapse unchanged")
@@ -1110,6 +1163,27 @@ fn mode_toggle(ui: &mut Ui, d: &DiffTab, mode: DiffViewMode, acts: &mut Vec<Act>
     });
 }
 
+/// Preview | Code, for files that have both (SVG, Markdown).
+fn preview_toggle(ui: &mut Ui, previewing: bool, acts: &mut Vec<Act>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        // Right-to-left layout: add in reverse so they read Preview | Code.
+        for (code, glyph, label, tip) in [
+            (true, icon::CODE, "Code", "The text diff"),
+            (false, icon::EYE, "Preview", "The rendered file"),
+        ] {
+            let selected = previewing != code;
+            let resp = ui
+                .add(egui::Button::selectable(selected, format!("{glyph} {label}")))
+                .on_hover_text(tip);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+            if resp.clicked() && !selected {
+                acts.push(Act::ShowCode(code));
+            }
+        }
+    });
+}
+
 /// History and Blame: open the full-screen file history view.
 fn history_buttons(ui: &mut Ui, acts: &mut Vec<Act>) {
     // Right-to-left layout: add in reverse.
@@ -1137,7 +1211,7 @@ fn history_buttons(ui: &mut Ui, acts: &mut Vec<Act>) {
 }
 
 /// Centred explanation panel (guards, empty state, errors).
-fn panel(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, detail: Option<&str>, add: impl FnOnce(&mut Ui)) {
+pub(super) fn panel(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, detail: Option<&str>, add: impl FnOnce(&mut Ui)) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.3).max(16.0));
         ui.label(RichText::new(glyph).size(36.0).color(p.text_faint));
@@ -1151,7 +1225,7 @@ fn panel(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, detail: Option<&str
     });
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(super) fn human_bytes(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     if bytes as f64 >= MB {
         format!("{:.1} MB", bytes as f64 / MB)

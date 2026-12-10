@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use gityas_core::diff::{DiffTarget, FileDiff, HunkRef};
+use gityas_core::diff::{DiffTarget, FileDiff, FileSides, HunkRef};
 use gityas_core::models::{
     AbortMergeOutcome, Branch, BranchKind, CommitBody, CommitSignature, DeletedMergeAction, Delta, FetchSummary, FileBlame,
     FileHistoryEntry, FileState, Head, MergeConflict, MergeOutcome, PullOutcome, PushOutcome, RemoteOp, ResetMode, StashApplyOutcome,
@@ -527,6 +527,13 @@ impl Engine {
             diff::get_file_diff(repo, &target, &file, &config)
         })
         .await
+    }
+
+    /// The raw bytes of both sides of `file` in `target` (each side at most `max_bytes`), for the image and
+    /// rendered-document viewers.
+    pub async fn file_sides(&self, target: DiffTarget, file: Delta, max_bytes: u64) -> Result<FileSides> {
+        self.with_repo(move |_, _, repo| diff::get_file_sides(repo, &target, &file, max_bytes))
+            .await
     }
 
     /// Commits that changed `path` (newest first, renames followed), at most `FILE_HISTORY_MAX` of them.
