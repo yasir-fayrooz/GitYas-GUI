@@ -240,7 +240,7 @@ fn every_command(e: &Engine) -> Vec<(&'static str, Call)> {
         call!("pull", |e: Engine, _o: Oid| async move { e.pull("refs/heads/main".into()).await }),
         call!(
             "push",
-            |e: Engine, _o: Oid| async move { e.push("refs/heads/main".into(), false).await }
+            |e: Engine, _o: Oid| async move { e.push("refs/heads/main".into(), None).await }
         ),
         call!("merge", |e: Engine, _o: Oid| async move {
             e.merge("refs/heads/a".into(), "refs/heads/b".into()).await
@@ -689,8 +689,39 @@ async fn publish_branch_pushes_a_branch_that_is_not_checked_out() {
     assert_eq!(side.upstream.as_deref(), Some("upstream/renamed"));
     assert!(!side.is_head);
     // Now it has an upstream: a plain push goes there.
-    let pushed = t.engine.push("refs/heads/side".into(), false).await.unwrap();
+    let pushed = t.engine.push("refs/heads/side".into(), None).await.unwrap();
     assert_eq!((pushed.remote.as_str(), pushed.upstream_set), ("upstream", false));
+}
+
+/// Files with an external filter (Git LFS) end up as the real files after a checkout, and a filter that fails is
+/// reported instead of silently leaving pointers behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_runs_external_filters_and_reports_failures() {
+    let t = test_engine();
+    let dir = TempDir::new().unwrap();
+    let repo = init(dir.path());
+    let mut config = repo.config().unwrap();
+    config.set_str("filter.caps.clean", "tr a-z A-Z").unwrap();
+    config.set_str("filter.caps.smudge", "tr A-Z a-z").unwrap();
+    config.set_str("filter.caps.required", "true").unwrap();
+    // git2 commits what is written, so these are the stored forms.
+    let first = commit(&repo, &[(".gitattributes", "*.up filter=caps\n"), ("a.up", "ONE\n")], "one");
+    let second = commit(&repo, &[("a.up", "TWO\n")], "two");
+    t.install_session(dir.path());
+
+    t.engine.checkout(CheckoutTarget::Commit(oid(first))).await.unwrap();
+    assert_eq!(read(&repo, "a.up"), "one\n");
+    assert_eq!(t.engine.file_state().await.unwrap(), Default::default());
+    t.sink.take();
+
+    config.set_str("filter.caps.smudge", "false").unwrap();
+    t.engine.checkout(CheckoutTarget::Commit(oid(second))).await.unwrap();
+    let warned = t
+        .sink
+        .take()
+        .into_iter()
+        .any(|e| matches!(e, AppEvent::Warning(m) if m.contains("a.up")));
+    assert!(warned);
 }
 
 // ---- remote operations ----------------------------------------------------------------------------------------
@@ -713,7 +744,7 @@ async fn push_to_local_bare_then_fetch_from_it() {
     let r = with_remote();
     let ctx = t.install_session(r.work.workdir().unwrap());
 
-    let pushed = t.engine.push("refs/heads/main".into(), false).await.unwrap();
+    let pushed = t.engine.push("refs/heads/main".into(), None).await.unwrap();
     assert_eq!(pushed.remote, "origin");
     assert_eq!(pushed.remote_ref, "refs/heads/main");
     assert!(pushed.upstream_set);
@@ -753,7 +784,7 @@ async fn fetch_prunes_branches_deleted_on_the_remote() {
     let t = test_engine();
     let r = with_remote();
     t.install_session(r.work.workdir().unwrap());
-    t.engine.push("refs/heads/main".into(), false).await.unwrap();
+    t.engine.push("refs/heads/main".into(), None).await.unwrap();
     let (_d, other) = other_clone(&r.bare_path);
     git2_push(&other, "refs/heads/main:refs/heads/gone");
     t.engine.fetch(None).await.unwrap();
@@ -774,7 +805,7 @@ async fn pull_fast_forward() {
     let t = test_engine();
     let r = with_remote();
     t.install_session(r.work.workdir().unwrap());
-    t.engine.push("refs/heads/main".into(), false).await.unwrap();
+    t.engine.push("refs/heads/main".into(), None).await.unwrap();
     let (_d, other) = other_clone(&r.bare_path);
     let theirs = commit(&other, &[("g.txt", "theirs\n")], "theirs");
     git2_push(&other, "refs/heads/main:refs/heads/main");
@@ -814,7 +845,7 @@ async fn pull_with_conflicts_then_resolve_and_commit_the_merge() {
     set_signature(&t);
     let r = with_remote();
     t.install_session(r.work.workdir().unwrap());
-    t.engine.push("refs/heads/main".into(), false).await.unwrap();
+    t.engine.push("refs/heads/main".into(), None).await.unwrap();
     let (_d, other) = other_clone(&r.bare_path);
     commit(&other, &[("f.txt", "one\nTHEIRS\nthree\n")], "theirs");
     git2_push(&other, "refs/heads/main:refs/heads/main");
@@ -956,7 +987,7 @@ async fn remote_op_on_a_cancelled_session_is_cancelled() {
     // What open_repository does before switching: cancel the session and its remote ops.
     t.engine.inner.sessions.cancel_active();
     assert_eq!(t.engine.fetch(None).await, Err(GitYasError::Cancelled));
-    assert_eq!(t.engine.push("refs/heads/main".into(), false).await, Err(GitYasError::Cancelled));
+    assert_eq!(t.engine.push("refs/heads/main".into(), None).await, Err(GitYasError::Cancelled));
     assert!(t.sink.take().is_empty());
     assert!(
         Repository::open_bare(&r.bare_path)
@@ -1217,6 +1248,27 @@ fn reporter_finish_emits_final_100_only_when_a_total_was_known() {
 }
 
 // ---- repository states ----------------------------------------------------------------------------------------
+
+/// The untracked file is deleted before the nested repository is refused: the list must show that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discard_that_fails_part_way_still_refreshes_the_files() {
+    let t = test_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init(dir.path());
+    commit(&repo, &[("f.txt", "one\n")], "c");
+    write(&repo, "a.txt", "untracked\n");
+    init(&dir.path().join("nested"));
+    t.install_session(dir.path());
+    let untracked = |path: &str| Delta::new(std::path::PathBuf::from(path), DeltaChange::Untracked);
+
+    let result = t.engine.discard_files(vec![untracked("a.txt"), untracked("nested/")]).await;
+    assert!(matches!(result, Err(GitYasError::InvalidInput(_))), "{result:?}");
+    let files = t.sink.take().into_iter().find_map(|e| match e {
+        AppEvent::GitFilesChanged { files, .. } => Some(files),
+        _ => None,
+    });
+    assert!(files.unwrap().unstaged.iter().all(|d| d.path != std::path::Path::new("a.txt")));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_repository_working_tree_commands_fail_cleanly() {

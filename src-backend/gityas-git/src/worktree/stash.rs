@@ -19,12 +19,12 @@
 //! Matches the git CLI tree-for-tree (tested with `git stash push` as an oracle). If resetting fails after the
 //! stash ref was written, nothing is lost: the content is in the stash.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use git2::build::CheckoutBuilder;
 use git2::{ErrorCode, Repository, StashFlags};
-use gityas_core::models::{CommitSignature, Delta};
+use gityas_core::models::{CommitSignature, Delta, DeltaChange};
 use gityas_core::{GitYasError, Oid, Result};
 
 use super::{delta_paths, exists_no_follow, remove_worktree_file};
@@ -51,6 +51,20 @@ pub fn create_stash(
     let sig = signature_now(signature)?;
     if head_commit(repo)?.is_none() {
         return Err(no_base_commit());
+    }
+    // libgit2 would stash the whole content of changed files with an external filter (Git LFS): stash those (with
+    // everything else) through `stash_files`, which runs the filter.
+    if crate::filters::in_use(repo)? {
+        let changes = crate::status::get_status(repo)?;
+        let files: Vec<Delta> = changes
+            .unstaged
+            .into_iter()
+            .chain(changes.staged)
+            .filter(|d| include_untracked || d.change != DeltaChange::Untracked)
+            .collect();
+        if !crate::filters::clean(repo, files.iter().map(|d| d.path.as_path()))?.is_empty() {
+            return stash_files(repo, signature, &files, message, include_untracked).map(Some);
+        }
     }
     let flags = if include_untracked {
         StashFlags::INCLUDE_UNTRACKED
@@ -129,6 +143,7 @@ pub fn stash_files(
         Err(err) => return Err(git_error(err)),
     };
     let describe = describe_base(repo, &base)?;
+    let filtered = crate::filters::clean(repo, tracked.iter().chain(&untracked).copied())?;
 
     // i: the full index.
     let i_tree = repo.find_tree(index.write_tree().map_err(git_error)?).map_err(git_error)?;
@@ -144,7 +159,7 @@ pub fn stash_files(
         let mut u_index = git2::Index::new().map_err(git_error)?;
         for path in &untracked {
             u_index
-                .add(&worktree_entry(repo, &workdir, path, None, trust_filemode)?)
+                .add(&worktree_entry(repo, &workdir, path, None, trust_filemode, &filtered)?)
                 .map_err(git_error)?;
         }
         let u_tree = repo.find_tree(u_index.write_tree_to(repo).map_err(git_error)?).map_err(git_error)?;
@@ -161,7 +176,7 @@ pub fn stash_files(
         if exists_no_follow(&workdir.join(path))? {
             let existing = w_index.get_path(path, 0).map(|e| e.mode);
             w_index
-                .add(&worktree_entry(repo, &workdir, path, existing, trust_filemode)?)
+                .add(&worktree_entry(repo, &workdir, path, existing, trust_filemode, &filtered)?)
                 .map_err(git_error)?;
         } else if w_index.get_path(path, 0).is_some() {
             w_index.remove(path, 0).map_err(git_error)?;
@@ -237,6 +252,7 @@ fn worktree_entry(
     path: &Path,
     existing_mode: Option<u32>,
     trust_filemode: bool,
+    filtered: &HashMap<PathBuf, crate::filters::Cleaned>,
 ) -> Result<git2::IndexEntry> {
     let full = workdir.join(path);
     let meta = std::fs::symlink_metadata(&full)?;
@@ -245,7 +261,10 @@ fn worktree_entry(
         let id = repo.blob(target.as_os_str().as_encoded_bytes()).map_err(git_error)?;
         (id, MODE_LINK)
     } else if meta.is_file() {
-        let id = repo.blob_path(&full).map_err(git_error)?;
+        let id = match filtered.get(path) {
+            Some(cleaned) => cleaned.id,
+            None => repo.blob_path(&full).map_err(git_error)?,
+        };
         let mode = if trust_filemode {
             if is_executable(&meta) { MODE_EXEC } else { MODE_BLOB }
         } else {

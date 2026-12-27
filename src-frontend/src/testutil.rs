@@ -51,7 +51,8 @@ impl TestApp {
         let sink = std::sync::Arc::new(sink);
         let engine = gityas_engine::Engine::in_memory(sink.clone(), runtime.handle().clone()).unwrap_or_else(|e| panic!("engine: {e}"));
         let handle = runtime.handle().clone();
-        let mut builder = Harness::builder().with_size([1440.0, 900.0]);
+        // 60 frames per second: kittest's default of 4 would run out timers (toasts) within a few steps.
+        let mut builder = Harness::builder().with_size([1440.0, 900.0]).with_step_dt(1.0 / 60.0);
         if gpu {
             builder = builder.wgpu();
         }

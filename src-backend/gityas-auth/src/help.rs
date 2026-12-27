@@ -31,12 +31,10 @@ pub fn provider_help(provider: Provider) -> ProviderHelp {
             token_name: "personal access token",
             username_required: false,
             default_username: "x-access-token",
-            token_page_url: "https://github.com/settings/personal-access-tokens/new",
-            required_scopes: "Fine-grained token: Repository permissions > Contents: Read and write \
-                              (plus Workflows: Read and write to push changes to .github/workflows). \
-                              Classic token: the \"repo\" scope.",
-            help_text: "Create a fine-grained personal access token for the repositories you use. GitHub ignores the \
-                        username when a token is used, so you can leave it blank.",
+            token_page_url: "https://github.com/settings/tokens/new",
+            required_scopes: "The \"repo\" scope (plus \"workflow\" to push changes to .github/workflows).",
+            help_text: "Create a classic personal access token with the repo scope. Fine-grained tokens are not supported. \
+                        GitHub ignores the username when a token is used, so you can leave it blank.",
         },
         Provider::Gitlab => ProviderHelp {
             provider,

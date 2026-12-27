@@ -8,8 +8,8 @@
 //! * [`scheduler`]: fetches every remote of the active repository every `Settings::fetch_interval` (following
 //!   changes live), unless `EngineOptions::fetch_interval` disables it.
 //!
-//! Both run their git work on the blocking pool under the command lock (`Inner::with_session_repo`), stop as soon as
-//! the session token is cancelled, and never emit for a stale session.
+//! Both run their git work on the blocking pool, under the command lock (`Inner::with_session_repo`) except for the
+//! fetch itself, which waits for the network and must not hold up other commands. They stop as soon as the session token is cancelled, and never emit for a stale session.
 //!
 //! [`Refresh`]: crate::Refresh
 

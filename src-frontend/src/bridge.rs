@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use gityas_core::{AppEvent, EventSink, Result};
 use gityas_engine::Engine;
@@ -64,7 +65,8 @@ pub struct Bridge {
     events: mpsc::Receiver<AppEvent>,
     done_tx: mpsc::Sender<(TaskKey, Completion)>,
     done_rx: mpsc::Receiver<(TaskKey, Completion)>,
-    running: HashMap<TaskKey, usize>,
+    /// Commands in flight per key, and since when the key has been in use without a break.
+    running: HashMap<TaskKey, (usize, Instant)>,
 }
 
 impl Bridge {
@@ -104,7 +106,7 @@ impl Bridge {
         T: Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        *self.running.entry(key).or_default() += 1;
+        self.running.entry(key).or_insert_with(|| (0, Instant::now())).0 += 1;
         let fut = command(self.engine.clone());
         let tx = self.done_tx.clone();
         let ctx = self.ctx.clone();
@@ -133,12 +135,17 @@ impl Bridge {
     }
 
     pub fn is_running(&self, key: TaskKey) -> bool {
-        self.running.get(key).is_some_and(|n| *n > 0)
+        self.running.contains_key(key)
+    }
+
+    /// How long commands with this key have been running; `None` when none is.
+    pub fn running_for(&self, key: TaskKey) -> Option<Duration> {
+        self.running.get(key).map(|(_, since)| since.elapsed())
     }
 
     #[cfg(test)]
     pub fn any_running(&self) -> bool {
-        self.running.values().any(|n| *n > 0)
+        !self.running.is_empty()
     }
 
     /// Events received since the last call (top of each frame).
@@ -150,8 +157,11 @@ impl Bridge {
     pub(crate) fn drain_completions(&mut self) -> Vec<Completion> {
         let mut out = Vec::new();
         for (key, completion) in self.done_rx.try_iter() {
-            if let Some(n) = self.running.get_mut(key) {
+            if let Some((n, _)) = self.running.get_mut(key) {
                 *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.running.remove(key);
+                }
             }
             out.push(completion);
         }

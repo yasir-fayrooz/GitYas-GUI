@@ -6,7 +6,7 @@
 //! [`Intent`]s while drawing (no `&mut GitYasApp` inside the UI closures); [`run`] then turns each intent into an
 //! engine command / dialog / selection change. UI-free logic lives in [`model`].
 
-mod actions;
+pub mod actions;
 mod details;
 mod dialogs;
 mod graph_view;

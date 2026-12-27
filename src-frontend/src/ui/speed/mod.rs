@@ -39,9 +39,8 @@ const WIDTH: f32 = 460.0;
 const EXPANDED_HEIGHT: f32 = 540.0;
 /// The collapsed bar's height until its content was measured (header plus two rows of action keys).
 const COLLAPSED_HEIGHT: f32 = 96.0;
-/// Speed mode's toasts: success / info / warning, and errors (which elsewhere stay until dismissed).
+/// Speed mode's success / info / warning toasts are shorter than the main window's (errors are not).
 const TOAST_SECS: f64 = 2.5;
-const ERROR_TOAST_SECS: f64 = 6.0;
 /// Gap between the panel and the screen's right edge; the bottom also leaves room for a taskbar / dock.
 const SCREEN_MARGIN: f32 = 16.0;
 const TASKBAR_ROOM: f32 = 56.0;
@@ -51,7 +50,7 @@ const FLASH_SECS: f64 = 2.5;
 const SUMMARY_ID: &str = "speed_commit_summary";
 const PROMPT_ID: &str = "speed_prompt";
 const TAG_ID: &str = "speed_tag_name";
-const TASK_PROMPT: TaskKey = "speed_prompt";
+pub const TASK_PROMPT: TaskKey = "speed_prompt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Screen {
@@ -1313,11 +1312,10 @@ pub fn frame(ui: &mut Ui, app: &mut GitYasApp, modal_open: bool) {
     }
     place_window(&ctx, app);
     let now = ctx.input(|i| i.time);
-    app.notify.cap_lifetimes(TOAST_SECS, ERROR_TOAST_SECS);
+    app.notify.cap_lifetimes(TOAST_SECS);
     if app.speed.collapsed {
         // Toasts are only drawn on the open panel; keep them ageing so old ones do not pile up behind the bar.
-        let dt = f64::from(ctx.input(|i| i.stable_dt)).min(0.1);
-        app.notify.tick(dt, None);
+        app.notify.age(&ctx, None);
     }
     let newest = newest_toast(app);
     if newest != app.speed.seen_toast {
@@ -1417,7 +1415,8 @@ fn header(ui: &mut Ui, app: &mut GitYasApp, now: f64) {
         worktree::TASK_POP,
     ]
     .iter()
-    .any(|k| app.bridge.is_running(k));
+    .any(|k| app.bridge.is_running(k))
+        || ui::busy::active(app);
     let flash = app
         .speed
         .flash
@@ -2354,7 +2353,7 @@ mod tests {
         for _ in 0..80 {
             t.app().notify.tick(0.1, None);
         }
-        assert_eq!(t.app().notify.toasts().count(), 0, "even the error is gone after 6 s in speed mode");
+        assert_eq!(t.app().notify.toasts().count(), 0, "even the error is gone");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! * parents outside the list (shallow boundary, hidden commits) are ignored instead of `unwrap()`-panicking.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use git2::{ErrorCode, Repository, RepositoryState};
 use gityas_core::models::{Commit, CommitSignature, Delta, Head, RefTip, ResetMode};
@@ -18,6 +19,7 @@ use crate::cache::ref_tips;
 use crate::convert::{oid_from_git, oid_to_git};
 use crate::git_error;
 use crate::gitoxide::{self, GixRepo};
+use crate::hooks;
 use crate::status::{delta_from_git, sort_deltas};
 
 /// Converts one commit into the listed/cached row. Author name/email and summary are decoded lossily for display
@@ -262,6 +264,17 @@ pub fn build_commit_message(message: &str, description: Option<&str>) -> Result<
 ///   Rebase, `git am` and multi-commit sequences are refused (committing would corrupt their state).
 ///   Bisect is allowed and its state is kept.
 pub fn commit_staged_files(repo: &mut Repository, signature: &CommitSignature, message: &str, description: Option<&str>) -> Result<Oid> {
+    commit_staged_files_cancellable(repo, signature, message, description, None)
+}
+
+/// [`commit_staged_files`]; setting `cancel` stops a hook that is running (nothing is committed then).
+pub fn commit_staged_files_cancellable(
+    repo: &mut Repository,
+    signature: &CommitSignature,
+    message: &str,
+    description: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Oid> {
     let sig = signature_now(signature)?;
     let message = build_commit_message(message, description)?;
 
@@ -285,25 +298,18 @@ pub fn commit_staged_files(repo: &mut Repository, signature: &CommitSignature, m
         .map_err(git_error)?;
     }
 
-    let mut index = repo.index().map_err(git_error)?;
-    index.read(false).map_err(git_error)?;
-    if index.has_conflicts() {
-        return Err(GitYasError::InvalidInput("resolve all conflicts before committing".into()));
+    let mut tree = staged_tree(repo, merge_heads.is_empty())?;
+    if hooks::exists(repo, "pre-commit") {
+        hooks::run(repo, "pre-commit", &[], None, cancel)?;
+        // The hook may have staged something itself (formatters do).
+        tree = staged_tree(repo, merge_heads.is_empty())?;
     }
-    let tree_id = index.write_tree().map_err(git_error)?;
-    let tree = repo.find_tree(tree_id).map_err(git_error)?;
+    let message = message_through_hooks(repo, message, state, cancel)?;
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(GitYasError::Cancelled);
+    }
 
     let head = head_commit(repo)?;
-    if merge_heads.is_empty() {
-        let unchanged = match &head {
-            Some(head) => head.tree_id() == tree_id,
-            None => tree.is_empty(),
-        };
-        if unchanged {
-            return Err(GitYasError::InvalidInput("nothing staged to commit".into()));
-        }
-    }
-
     let mut parents: Vec<git2::Commit<'_>> = head.into_iter().collect();
     for oid in merge_heads {
         parents.push(repo.find_commit(oid).map_err(git_error)?);
@@ -315,7 +321,48 @@ pub fn commit_staged_files(repo: &mut Repository, signature: &CommitSignature, m
     if cleanup {
         repo.cleanup_state().map_err(git_error)?;
     }
+    // The commit exists whatever this one says, as with git.
+    if let Err(err) = hooks::run(repo, "post-commit", &[], None, cancel) {
+        tracing::warn!("post-commit hook: {err}");
+    }
     oid_from_git(oid)
+}
+
+/// The index as a tree. Refused with conflicts, and when it equals HEAD's tree unless that is allowed (merges).
+fn staged_tree(repo: &Repository, must_differ: bool) -> Result<git2::Tree<'_>> {
+    let mut index = repo.index().map_err(git_error)?;
+    index.read(true).map_err(git_error)?;
+    if index.has_conflicts() {
+        return Err(GitYasError::InvalidInput("resolve all conflicts before committing".into()));
+    }
+    let tree = repo.find_tree(index.write_tree().map_err(git_error)?).map_err(git_error)?;
+    let unchanged = match head_commit(repo)? {
+        Some(head) => head.tree_id() == tree.id(),
+        None => tree.is_empty(),
+    };
+    if must_differ && unchanged {
+        return Err(GitYasError::InvalidInput("nothing staged to commit".into()));
+    }
+    Ok(tree)
+}
+
+/// Lets `prepare-commit-msg` and `commit-msg` edit or refuse the message, in `COMMIT_EDITMSG` as git does.
+fn message_through_hooks(repo: &Repository, message: String, state: RepositoryState, cancel: Option<&AtomicBool>) -> Result<String> {
+    if !hooks::exists(repo, "prepare-commit-msg") && !hooks::exists(repo, "commit-msg") {
+        return Ok(message);
+    }
+    let file = repo.path().join("COMMIT_EDITMSG");
+    std::fs::write(&file, &message)?;
+    let path = file.to_string_lossy().replace('\\', "/");
+    let source = if state == RepositoryState::Merge { "merge" } else { "message" };
+    hooks::run(repo, "prepare-commit-msg", &[&path, source], None, cancel)?;
+    hooks::run(repo, "commit-msg", &[&path], None, cancel)?;
+    let edited = std::fs::read_to_string(&file)?;
+    let edited = git2::message_prettify(edited, None).map_err(git_error)?;
+    if edited.trim().is_empty() {
+        return Err(GitYasError::InvalidInput("a commit hook left the commit message empty".into()));
+    }
+    Ok(edited)
 }
 
 /// Replaces the message of `commit`, which must be HEAD or one of its ancestors, and returns the reworded commit's

@@ -109,7 +109,9 @@ async fn ready(t: &TestEngine, gitdir: &Path) {
         assert!(start.elapsed() < TIMEOUT, "watcher never delivered an event");
     }
     // Let the probe's tail settle, then start from a clean slate.
-    collect(t, Duration::from_millis(200)).await;
+    while !collect(t, Duration::from_millis(200)).await.is_empty() {
+        assert!(start.elapsed() < TIMEOUT, "the probe's events never stopped");
+    }
 }
 
 async fn finishes(task: JoinHandle<()>) -> bool {
@@ -125,11 +127,15 @@ async fn working_tree_change_emits_git_files_changed() {
     let task = start_watcher(&t, &ctx, &dir.path().join(".git")).await;
 
     std::fs::write(dir.path().join("README"), "changed\n").unwrap();
-    let events = wait_for(&t, |e| has(e, "GitFilesChanged")).await;
-    let files = events.iter().find_map(|e| match e {
-        AppEvent::GitFilesChanged { repo, files } => Some((repo.clone(), files.clone())),
-        _ => None,
-    });
+    // A late notification about the test's own setup can bring the state from before the change first.
+    let latest = |e: &[AppEvent]| {
+        e.iter().rev().find_map(|e| match e {
+            AppEvent::GitFilesChanged { repo, files } => Some((repo.clone(), files.clone())),
+            _ => None,
+        })
+    };
+    let events = wait_for(&t, |e| latest(e).is_some_and(|(_, files)| !files.is_clean())).await;
+    let files = latest(&events);
     let (repo, files) = files.unwrap_or_else(|| panic!("no GitFilesChanged in {:?}", names(&events)));
     assert_eq!(repo, ctx.repo_id);
     assert_eq!(files.unstaged.len(), 1, "{files:?}");
@@ -313,6 +319,7 @@ async fn replaced_session_watcher_goes_quiet() {
     repo_with_commit(other.path());
     t.install_session(other.path()); // cancels `old`
     assert!(finishes(task).await);
+    t.sink.take(); // what it emitted before the switch
     std::fs::write(dir.path().join("README"), "changed\n").unwrap();
     let events = collect(&t, QUIET).await;
     assert!(events.is_empty(), "{:?}", names(&events));
@@ -481,7 +488,11 @@ async fn scheduler_fetches_remote_changes_and_emits_remote_refs() {
     let oid = advance_remote(&bare);
 
     let task = spawn_every(&t, &ctx, Duration::from_millis(100));
-    let events = wait_for(&t, |e| remote_main(e).as_deref() == Some(oid.to_string().as_str())).await;
+    // The events come from one refresh but can straddle a poll of the sink.
+    let events = wait_for(&t, |e| {
+        remote_main(e).as_deref() == Some(oid.to_string().as_str()) && has(e, "RemotesUpdated")
+    })
+    .await;
     assert_eq!(remote_main(&events), Some(oid.to_string()), "{:?}", names(&events));
     for name in ["CommitsUpdated", "LocalBranchesUpdated", "RemotesUpdated"] {
         assert!(has(&events, name), "{name} missing: {:?}", names(&events));
@@ -554,6 +565,76 @@ async fn scheduler_skips_tick_while_a_remote_op_is_in_flight() {
     let events = wait_for(&t, |e| has(e, "RemoteBranchesUpdated")).await;
     assert!(has(&events, "RemoteBranchesUpdated"), "{:?}", names(&events));
     ctx.cancel.cancel();
+    assert!(finishes(task).await);
+}
+
+/// A remote that accepts connections and never answers; `true` arrives for every connection.
+fn stalled_remote(repo: &git2::Repository) -> std::sync::mpsc::Receiver<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            open.push(stream);
+            if tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    repo.remote("origin", &url).unwrap();
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_background_fetch_does_not_hold_up_commands_or_a_session_switch() {
+    let t = test_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let connected = stalled_remote(&repo_with_commit(dir.path()));
+    let ctx = t.install_session(dir.path());
+    let task = spawn_every(&t, &ctx, Duration::from_millis(30));
+    connected.recv_timeout(TIMEOUT).unwrap();
+
+    std::fs::write(dir.path().join("README"), "changed\n").unwrap();
+    let started = Instant::now();
+    let change = gityas_core::models::Delta::new("README", gityas_core::models::DeltaChange::Modified);
+    t.engine.stage_files(vec![change]).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "staging waited {:?}", started.elapsed());
+    assert_eq!(t.engine.file_state().await.unwrap().staged.len(), 1);
+
+    let started = Instant::now();
+    t.engine.inner.sessions.cancel_active();
+    assert!(finishes(task).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stopping waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_operation_interrupts_the_background_fetch_which_resumes_later() {
+    let t = test_engine();
+    let dir = tempfile::tempdir().unwrap();
+    let connected = stalled_remote(&repo_with_commit(dir.path()));
+    let ctx = t.install_session(dir.path());
+    let task = spawn_every(&t, &ctx, Duration::from_millis(30));
+    connected.recv_timeout(TIMEOUT).unwrap();
+
+    let paused = tokio::time::timeout(Duration::from_secs(20), t.engine.inner.sessions.pause_background_fetch())
+        .await
+        .unwrap();
+    while connected.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        connected.try_recv().is_err(),
+        "a background fetch started during the user's operation"
+    );
+    assert!(!task.is_finished(), "an interrupted fetch must not end the scheduler");
+
+    drop(paused);
+    connected.recv_timeout(TIMEOUT).unwrap();
+    t.engine.inner.sessions.cancel_active();
     assert!(finishes(task).await);
 }
 

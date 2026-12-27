@@ -15,9 +15,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use git2::CredentialType;
 use gityas_core::models::{RefUpdate, RemoteFetch};
@@ -32,6 +32,10 @@ use crate::refscan::{RefScanCache, RefSnapshot, scan_refs};
 
 /// How often the calling thread forwards progress while a transfer runs.
 const POLL: Duration = Duration::from_millis(50);
+
+/// How long a cancelled fetch may take to stop by itself before it is left behind (see
+/// [`with_progress_abandonable`]).
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether `url` goes through gitoxide: always for HTTP(S) and `git://`; for SSH when an `ssh` program is
 /// configured or on `PATH`; for local paths when `git` is on `PATH` (gitoxide runs `git upload-pack` for them).
@@ -154,15 +158,36 @@ fn with_credentials<T>(
 
 type CredentialsFn = Box<dyn FnMut(gix::credentials::helper::Action) -> gix::Result<Option<gix::credentials::protocol::Outcome>> + Send>;
 
+/// Makes a credential helper return only what it has saved: `GCM_INTERACTIVE=never` stops Git Credential Manager from
+/// opening its sign-in window, `GIT_TERMINAL_PROMPT=0` is git's own switch, which other helpers follow. gitoxide has
+/// no way to set a helper's environment, so the helper becomes the shell script git would run for it.
+fn make_non_interactive(program: &mut gix::credentials::Program) {
+    use gix::credentials::program::Kind;
+    let command = match &program.kind {
+        Kind::Builtin => return,
+        Kind::ExternalName { name_and_args } => {
+            let git = gix::path::env::exe_invocation().to_string_lossy().replace('\\', "/");
+            format!("{} credential-{name_and_args}", gix::quote::single(git.as_bytes().as_bstr()))
+        }
+        Kind::ExternalPath { path_and_args: command } | Kind::ExternalShellScript(command) => command.to_string(),
+    };
+    program.kind = Kind::ExternalShellScript(format!("export GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0; {command}").into());
+}
+
 /// The gitoxide credentials callback for one attempt.
-fn credentials_fn(repo: &gix::Repository, url: &str, creds: Creds, log: Arc<Mutex<AuthLog>>) -> CredentialsFn {
+fn credentials_fn(repo: &gix::Repository, url: &str, creds: Creds, interactive: bool, log: Arc<Mutex<AuthLog>>) -> CredentialsFn {
     use gix::credentials::helper::Action;
     let helpers = match &creds {
         Creds::Helper => gix::url::parse(url.as_bytes().as_bstr())
             .ok()
             .and_then(|url| repo.config_snapshot().credential_helpers(url).ok())
-            .map(|(cascade, _, mut prompt)| {
-                // Never prompt (no terminal; libgit2's helper did not prompt either).
+            .map(|(mut cascade, _, mut prompt)| {
+                if !interactive {
+                    for program in &mut cascade.programs {
+                        make_non_interactive(program);
+                    }
+                }
+                // Never prompt ourselves (no terminal); a helper may still open its own window when `interactive`.
                 prompt.mode = gix::prompt::Mode::Disable;
                 prompt.askpass = None;
                 (cascade, prompt)
@@ -247,9 +272,7 @@ fn classify(err: gix::Error, url: &str, log: &AuthLog, ctx: &RemoteContext<'_>) 
     AttemptError::Other(redact_error(err))
 }
 
-/// Runs `work` on a worker thread while this thread forwards gitoxide progress to `ctx.progress`. A first
-/// "counting objects" report goes out before the transfer starts; `None` when the operation was cancelled by then.
-fn with_progress<T: Send>(ctx: &RemoteContext<'_>, work: impl FnOnce(&gix::progress::tree::Root) -> T + Send) -> Option<T> {
+fn report_start(ctx: &RemoteContext<'_>) {
     if let Some(report) = ctx.progress {
         report(&TransferProgress::Fetch {
             received_objects: 0,
@@ -260,35 +283,82 @@ fn with_progress<T: Send>(ctx: &RemoteContext<'_>, work: impl FnOnce(&gix::progr
             received_bytes: 0,
         });
     }
+}
+
+/// Runs `work` on a worker thread while this thread forwards gitoxide progress to `ctx.progress`. A first
+/// "counting objects" report goes out before the transfer starts; `None` when the operation was cancelled by then.
+fn with_progress<T: Send>(ctx: &RemoteContext<'_>, work: impl FnOnce(&gix::progress::tree::Root) -> T + Send) -> Option<T> {
+    report_start(ctx);
     if ctx.is_cancelled() {
         return None;
     }
     let root = gix::progress::tree::Root::new();
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| work(&root));
-        let mut snapshot = Vec::new();
-        let mut last: Option<TransferProgress> = None;
-        loop {
-            let finished = worker.is_finished();
-            if let Some(report) = ctx.progress {
-                root.sorted_snapshot(&mut snapshot);
-                if let Some(progress) = progress_from(&snapshot)
-                    && last.as_ref() != Some(&progress)
-                {
-                    report(&progress);
-                    last = Some(progress);
-                }
-            }
-            if finished {
-                break;
-            }
-            std::thread::sleep(POLL);
-        }
+        forward_progress(ctx, &root, || worker.is_finished());
         match worker.join() {
             Ok(value) => Some(value),
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// [`with_progress`] for a fetch, whose `work` can be left behind: gitoxide notices a cancellation only when data
+/// arrives, so a server that stopped answering would keep the operation (and whatever waits for it) busy until the
+/// connection times out. `work` gets its own stop flag and must check it before it writes anything.
+fn with_progress_abandonable<T: Send + 'static>(
+    ctx: &RemoteContext<'_>,
+    work: impl FnOnce(&gix::progress::tree::Root, &AtomicBool) -> T + Send + 'static,
+) -> Option<T> {
+    report_start(ctx);
+    if ctx.is_cancelled() {
+        return None;
+    }
+    let root = gix::progress::tree::Root::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = std::thread::spawn({
+        let (root, stop) = (Arc::clone(&root), Arc::clone(&stop));
+        move || work(&root, &stop)
+    });
+    let mut cancelled_at: Option<Instant> = None;
+    let mut abandoned = false;
+    forward_progress(ctx, &root, || {
+        if ctx.is_cancelled() {
+            stop.store(true, Ordering::SeqCst);
+            abandoned = cancelled_at.get_or_insert_with(Instant::now).elapsed() > CANCEL_GRACE;
+        }
+        abandoned || worker.is_finished()
+    });
+    if abandoned && !worker.is_finished() {
+        tracing::debug!("cancelled fetch left behind: the server is not answering");
+        return None;
+    }
+    match worker.join() {
+        Ok(value) => Some(value),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Reports `root`'s progress to `ctx.progress` until `finished`.
+fn forward_progress(ctx: &RemoteContext<'_>, root: &Arc<gix::progress::tree::Root>, mut finished: impl FnMut() -> bool) {
+    let mut snapshot = Vec::new();
+    let mut last: Option<TransferProgress> = None;
+    loop {
+        let done = finished();
+        if let Some(report) = ctx.progress {
+            root.sorted_snapshot(&mut snapshot);
+            if let Some(progress) = progress_from(&snapshot)
+                && last.as_ref() != Some(&progress)
+            {
+                report(&progress);
+                last = Some(progress);
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// The final 100% report once a pack of `objects` objects was received and indexed (a fast transfer can finish
@@ -360,19 +430,24 @@ pub(crate) fn fetch_remote(
     let repo = gitoxide::open(repo_dir)?;
     let mut scans = RefScanCache::default();
     let before = scan_refs(&repo, &mut scans)?;
-    let never = AtomicBool::new(false);
-    let interrupt = ctx.cancel.unwrap_or(&never);
+    let interactive = ctx.interactive;
     let shared = repo.clone().into_sync();
 
     let outcome = with_credentials(session, ctx, url, |creds| {
         let log = Arc::new(Mutex::new(AuthLog::default()));
-        let result = with_progress(ctx, |root| -> gix::Result<(Vec<String>, usize)> {
+        let (shared, remote_name, remote_url) = (shared.clone(), name.to_owned(), url.to_owned());
+        let worker_log = Arc::clone(&log);
+        let result = with_progress_abandonable(ctx, move |root, stop| -> gix::Result<(Vec<String>, usize)> {
             let repo = shared.to_thread_local();
-            let remote = repo.find_remote(name.as_bytes().as_bstr())?;
+            let remote = repo.find_remote(remote_name.as_bytes().as_bstr())?;
             let mut connection = remote.connect(gix::remote::Direction::Fetch)?;
-            connection.set_credentials(credentials_fn(&repo, url, creds, Arc::clone(&log)));
+            connection.set_credentials(credentials_fn(&repo, &remote_url, creds, interactive, worker_log));
             let prepared = connection.prepare_fetch(root.add_child("handshake"), Default::default())?;
-            let outcome = prepared.receive(root.add_child("fetch"), interrupt)?;
+            // Nobody may be waiting any more: change nothing then.
+            if stop.load(Ordering::SeqCst) {
+                return Err(gix::Error::from_error(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+            }
+            let outcome = prepared.receive(root.add_child("fetch"), stop)?;
             // Destinations the remote still has (for pruning).
             let kept = outcome
                 .ref_map
@@ -485,6 +560,7 @@ fn diff(before: &RefSnapshot, after: &RefSnapshot) -> Result<Vec<RefUpdate>> {
 pub(crate) fn clone(url: &str, dest: &Path, ctx: &RemoteContext<'_>, session: &Session<'_>) -> Result<()> {
     let never = AtomicBool::new(false);
     let interrupt = ctx.cancel.unwrap_or(&never);
+    let interactive = ctx.interactive;
     with_credentials(session, ctx, url, |creds| {
         let log = Arc::new(Mutex::new(AuthLog::default()));
         let result = with_progress(ctx, |root| -> gix::Result<usize> {
@@ -494,7 +570,8 @@ pub(crate) fn clone(url: &str, dest: &Path, ctx: &RemoteContext<'_>, session: &S
                 .with_in_memory_config_overrides(gitoxide::IDENTITY_FALLBACK)
                 .configure_connection(move |connection| {
                     let repo = connection.remote().repo().clone();
-                    connection.set_credentials(credentials_fn(&repo, &callback_url, creds.clone(), Arc::clone(&callback_log)));
+                    let log = Arc::clone(&callback_log);
+                    connection.set_credentials(credentials_fn(&repo, &callback_url, creds.clone(), interactive, log));
                     Ok(())
                 });
             let (mut checkout, fetched) = prepare.fetch_then_checkout(root.add_child("fetch"), interrupt)?;
@@ -532,6 +609,49 @@ mod tests {
     #[test]
     fn progress_prefers_pack_counts_over_remote_lines() {
         assert_eq!(progress_from(&[]), None);
+    }
+
+    /// The password a helper returns that answers with the sign-in switches it sees in its environment.
+    fn helper_sees(interactive: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let config = dir.path().join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        // The empty value drops the helpers of the machine's own configuration.
+        text.push_str(
+            "[credential]\n\thelper =\n\thelper = \"!f() { echo username=u; \
+             echo password=[$GCM_INTERACTIVE,$GIT_TERMINAL_PROMPT,$1]; }; f\"\n",
+        );
+        std::fs::write(&config, text).unwrap();
+        let repo = gitoxide::open(dir.path()).unwrap();
+        let url = "https://example.com/o/r.git";
+        let mut get = credentials_fn(&repo, url, Creds::Helper, interactive, Arc::default());
+        let found = get(gix::credentials::helper::Action::get_for_url(url)).unwrap().unwrap();
+        match found.credentials {
+            gix::sec::identity::Credentials::UsernamePassword { password, .. } => password,
+            _ => panic!("expected a username and password"),
+        }
+    }
+
+    #[test]
+    fn background_operations_tell_the_helper_not_to_prompt() {
+        assert_eq!(helper_sees(false), "[never,0,get]");
+        assert_ne!(helper_sees(true), "[never,0,get]");
+    }
+
+    #[test]
+    fn named_helpers_still_run_through_git_when_not_interactive() {
+        let mut program = gix::credentials::Program::from_custom_definition("manager --x").unwrap();
+        make_non_interactive(&mut program);
+        let gix::credentials::program::Kind::ExternalShellScript(script) = &program.kind else {
+            panic!("expected a script, got {:?}", program.kind);
+        };
+        let script = script.to_string();
+        assert!(
+            script.starts_with("export GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0; '"),
+            "{script}"
+        );
+        assert!(script.ends_with("' credential-manager --x"), "{script}");
     }
 
     #[test]

@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use git2::{Direction, ErrorCode, FetchPrune, Repository};
-use gityas_core::{GitYasError, Result};
+use gityas_core::{GitYasError, Oid, Result};
 
 use super::RemoteContext;
 use super::auth::{ConfigSource, Session};
 use crate::convert::oid_from_git;
 use crate::git_error;
+use crate::hooks;
 use crate::repository::remote_names;
 
 /// A ref changed by a fetch (`old`/`new` `None` = created/deleted). Non-UTF-8 ref names are shown lossily.
@@ -127,7 +128,53 @@ pub fn default_remote(repo: &Repository) -> Result<String> {
 
 /// Pushes raw refspecs to `remote` (push URL if configured). Fails if the remote rejects any ref (reported via
 /// `push_update_reference`) or libgit2 refuses a non-fast-forward update.
+///
+/// Runs the repository's `pre-push` hook once the remote's refs are known and before anything is sent, as git does.
 pub fn push_refspecs(repo: &Repository, remote: &str, refspecs: &[String], ctx: &RemoteContext<'_>) -> Result<()> {
+    push(repo, remote, refspecs, None, ctx)
+}
+
+/// What a force push may overwrite: `remote_ref` as the user last saw it.
+struct Lease<'a> {
+    remote_ref: &'a str,
+    seen: git2::Oid,
+}
+
+impl Lease<'_> {
+    /// Refuses `update` if the remote branch holds commits other than the ones seen. The remote itself refuses the
+    /// push if the branch moves after this check, because the push names the value checked here.
+    fn check(&self, repo: &Repository, update: &git2::PushUpdate<'_>) -> Result<()> {
+        let current = update.src();
+        if update.dst_refname() != Some(self.remote_ref)
+            || current.is_zero()
+            || current == self.seen
+            || current == update.dst()
+            // Nothing is lost when the pushed branch contains it already (an error: not even known here).
+            || repo.graph_descendant_of(update.dst(), current).unwrap_or(false)
+        {
+            return Ok(());
+        }
+        Err(GitYasError::PushRejected(format!(
+            "{} was updated since you last fetched it, and a force push would delete commits you have not seen. Fetch \
+             first, then decide",
+            self.remote_ref.strip_prefix("refs/heads/").unwrap_or(self.remote_ref)
+        )))
+    }
+}
+
+/// `pre-push`'s input: one `<local ref> <local id> <remote ref> <remote id>` line per updated ref.
+fn pre_push_input(updates: &[git2::PushUpdate<'_>]) -> String {
+    let mut text = String::new();
+    for update in updates {
+        let local = String::from_utf8_lossy(update.src_refname_bytes());
+        let local = if local.is_empty() { "(delete)" } else { &local };
+        let remote_ref = String::from_utf8_lossy(update.dst_refname_bytes());
+        text.push_str(&format!("{local} {} {remote_ref} {}\n", update.dst(), update.src()));
+    }
+    text
+}
+
+fn push(repo: &Repository, remote: &str, refspecs: &[String], lease: Option<Lease<'_>>, ctx: &RemoteContext<'_>) -> Result<()> {
     let mut git_remote = find_remote(repo, remote)?;
     let url = git_remote
         .pushurl()
@@ -136,9 +183,27 @@ pub fn push_refspecs(repo: &Repository, remote: &str, refspecs: &[String], ctx: 
         .to_owned();
     let session = Session::new(ctx, &url, ConfigSource::Repo(repo.path().to_path_buf()))?;
     session.check_cancelled()?;
+    // Why our own checks stopped the push; libgit2 only passes on that they did.
+    let refused = std::cell::RefCell::new(None);
     let mut opts = git2::PushOptions::new();
-    opts.remote_callbacks(session.callbacks());
-    git_remote.push(refspecs, Some(&mut opts)).map_err(|e| session.map_error(e))?;
+    let mut callbacks = session.callbacks();
+    callbacks.push_negotiation(|updates| {
+        let checked = session
+            .check_cancelled()
+            .and_then(|()| lease.iter().try_for_each(|l| updates.iter().try_for_each(|u| l.check(repo, u))))
+            .and_then(|()| hooks::run(repo, "pre-push", &[remote, &url], Some(&pre_push_input(updates)), ctx.cancel));
+        checked.map_err(|err| {
+            refused.replace(Some(err));
+            git2::Error::new(ErrorCode::User, git2::ErrorClass::Callback, "push stopped")
+        })
+    });
+    opts.remote_callbacks(callbacks);
+    let pushed = git_remote.push(refspecs, Some(&mut opts));
+    drop(opts);
+    if let Some(err) = refused.take() {
+        return Err(err);
+    }
+    pushed.map_err(|e| session.map_error(e))?;
     let rejected = session.take_rejected();
     if !rejected.is_empty() {
         let detail = rejected.iter().map(|(r, s)| format!("{r} ({s})")).collect::<Vec<_>>().join(", ");
@@ -157,10 +222,14 @@ pub fn push_refspecs(repo: &Repository, remote: &str, refspecs: &[String], ctx: 
 }
 
 /// Pushes local branch `local_refname` (`refs/heads/x`) to its upstream. Without an upstream it pushes to the
-/// same name on [`default_remote`] and records that as the upstream. `force` uses a `+` refspec.
+/// same name on [`default_remote`] and records that as the upstream.
+///
+/// `force` overwrites the remote branch, but only while it is still at the given commit (what the user last saw;
+/// `git push --force-with-lease=<branch>:<commit>`): commits pushed by someone else since then are never deleted, the
+/// push fails with `PushRejected` instead.
 ///
 /// Unlike the old `push` command, tags are **not** pushed implicitly (use `refs::push_tag`).
-pub fn push_branch(repo: &Repository, local_refname: &str, force: bool, ctx: &RemoteContext<'_>) -> Result<PushOutcome> {
+pub fn push_branch(repo: &Repository, local_refname: &str, force: Option<&Oid>, ctx: &RemoteContext<'_>) -> Result<PushOutcome> {
     let short = local_refname
         .strip_prefix("refs/heads/")
         .ok_or_else(|| GitYasError::InvalidInput(format!("{local_refname:?} is not a local branch")))?;
@@ -178,8 +247,12 @@ pub fn push_branch(repo: &Repository, local_refname: &str, force: bool, ctx: &Re
         Some((remote, merge)) => (remote, merge, false),
         None => (default_remote(repo)?, local_refname.to_owned(), true),
     };
-    let spec = format!("{}{local_refname}:{remote_ref}", if force { "+" } else { "" });
-    push_refspecs(repo, &remote, &[spec], ctx)?;
+    let spec = format!("{}{local_refname}:{remote_ref}", if force.is_some() { "+" } else { "" });
+    let lease = force.map(crate::convert::oid_to_git).transpose()?.map(|seen| Lease {
+        remote_ref: &remote_ref,
+        seen,
+    });
+    push(repo, &remote, &[spec], lease, ctx)?;
     if upstream_set {
         set_upstream_config(repo, short, &remote, &remote_ref)?;
     }

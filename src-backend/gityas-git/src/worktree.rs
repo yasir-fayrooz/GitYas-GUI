@@ -10,6 +10,7 @@
 //! * [`discard_files`]: discards **working-tree** changes relative to the index (`git restore -- <paths>`); a path
 //!   not in the index (untracked) is deleted (`git clean`), directories are never deleted. Staged changes are kept;
 //!   the old code also threw away staged content, which is more destructive than the UI's "discard" suggests.
+//! * Files with an external filter (Git LFS) are staged through it (see [`crate::filters`]).
 //! * Conflicted paths are refused: conflicts are resolved through the merge-conflict API.
 //!
 //! Hunk operations live in [`hunks`], stash creation in [`stash`].
@@ -147,15 +148,21 @@ pub fn stage_files(repo: &Repository, files: &[Delta]) -> Result<()> {
     let workdir = ensure_workdir(repo)?;
     let mut index = repo.index().map_err(git_error)?;
     index.read(false).map_err(git_error)?;
+    let mut paths = Vec::with_capacity(files.len());
     for file in files {
-        let paths = delta_paths(file)?;
-        refuse_conflicts(&index, file, &paths)?;
-        for path in paths {
-            if exists_no_follow(&workdir.join(path))? {
-                index.add_path(path).map_err(git_error)?;
-            } else if index.get_path(path, 0).is_some() {
-                index.remove_path(path).map_err(git_error)?;
-            }
+        let of_file = delta_paths(file)?;
+        refuse_conflicts(&index, file, &of_file)?;
+        paths.extend(of_file);
+    }
+    let filtered = crate::filters::clean(repo, paths.iter().copied())?;
+    for path in paths {
+        if let Some(cleaned) = filtered.get(path) {
+            let existing = index.get_path(path, 0).map(|e| e.mode);
+            index.add(&cleaned.entry(path, existing)?).map_err(git_error)?;
+        } else if exists_no_follow(&workdir.join(path))? {
+            index.add_path(path).map_err(git_error)?;
+        } else if index.get_path(path, 0).is_some() {
+            index.remove_path(path).map_err(git_error)?;
         }
     }
     index.write().map_err(git_error)
@@ -214,5 +221,33 @@ pub fn discard_files(repo: &Repository, files: &[Delta]) -> Result<()> {
     for path in &restore {
         checkout.path(path.as_path());
     }
-    repo.checkout_index(Some(&mut index), Some(&mut checkout)).map_err(git_error)
+    repo.checkout_index(Some(&mut index), Some(&mut checkout)).map_err(git_error)?;
+    refresh_index_stat(repo, &restore);
+    Ok(())
+}
+
+/// Records the current size and time of `paths` in the index where their content matches it (`git update-index
+/// --refresh`). A discard can write a file with another size than the index has, for example CRLF instead of LF
+/// with `core.autocrlf`, and the status reports a different size as modified without comparing the content. The
+/// discard itself is done by then, so a failure (the index is locked) is only logged.
+fn refresh_index_stat(repo: &Repository, paths: &[PathBuf]) {
+    let refresh = || -> std::result::Result<(), git2::Error> {
+        let mut index = repo.index()?;
+        index.read(false)?;
+        for path in paths {
+            let Some(before) = index.get_path(path, 0) else { continue };
+            // Adding hashes the file through the filters; anything but the same content must not end up staged.
+            let same = index.add_path(path).is_ok()
+                && index
+                    .get_path(path, 0)
+                    .is_some_and(|after| after.id == before.id && after.mode == before.mode);
+            if !same {
+                index.add(&before)?;
+            }
+        }
+        index.write()
+    };
+    if let Err(err) = refresh() {
+        tracing::warn!("could not refresh the index after a discard: {err}");
+    }
 }

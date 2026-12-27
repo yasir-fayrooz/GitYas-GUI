@@ -348,6 +348,7 @@ fn check_not_conflicted(repo: &Repository, file: &Delta) -> Result<()> {
 pub fn stage_hunk(repo: &Repository, file: &Delta, hunk: &HunkRef) -> Result<()> {
     ensure_workdir(repo)?;
     check_not_conflicted(repo, file)?;
+    crate::filters::refuse_hunks(repo, &file.path)?;
     let (diff, located, pos) = verify(repo, Side::Unstaged, file, hunk)?;
     let info = located.hunks.get(pos).ok_or(GitYasError::StaleHunk)?;
     if located.status == git2::Delta::Untracked {
@@ -396,6 +397,7 @@ pub fn unstage_hunk(repo: &Repository, file: &Delta, hunk: &HunkRef) -> Result<(
 pub fn discard_hunk(repo: &Repository, file: &Delta, hunk: &HunkRef) -> Result<()> {
     let workdir = ensure_workdir(repo)?.to_path_buf();
     check_not_conflicted(repo, file)?;
+    crate::filters::refuse_hunks(repo, &file.path)?;
     let (_, located, pos) = verify(repo, Side::Unstaged, file, hunk)?;
     let info = located.hunks.get(pos).ok_or(GitYasError::StaleHunk)?;
     if located.status == git2::Delta::Untracked {
@@ -405,5 +407,7 @@ pub fn discard_hunk(repo: &Repository, file: &Delta, hunk: &HunkRef) -> Result<(
         return remove_worktree_file(&workdir.join(&file.path));
     }
     let (diff, status, ranges) = reversed_hunk(repo, Side::Unstaged, file, located.status, info)?;
-    apply_one_hunk(repo, &diff, ApplyLocation::WorkDir, &file.path, ranges, status)
+    apply_one_hunk(repo, &diff, ApplyLocation::WorkDir, &file.path, ranges, status)?;
+    super::refresh_index_stat(repo, std::slice::from_ref(&file.path));
+    Ok(())
 }

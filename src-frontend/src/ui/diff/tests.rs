@@ -1032,6 +1032,7 @@ fn image_diff_compares_both_versions() {
     // An added image shows on its own.
     std::fs::write(dir.path().join("new.png"), png(&[white], 1)).unwrap();
     refresh(&mut t);
+    t.settle_until("listed", |app| app.store.repo.as_ref().is_some_and(|r| r.files.unstaged.len() == 2));
     open_and_load(&mut t, unstaged("new.png", DeltaChange::Untracked));
     preview_loaded(&mut t);
     t.harness.get_by_label("Added");

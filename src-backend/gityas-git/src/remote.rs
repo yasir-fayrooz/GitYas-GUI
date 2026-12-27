@@ -53,6 +53,10 @@ pub struct RemoteContext<'a> {
     /// Fall back to git's saved credentials when no PAT is stored (or it is rejected): the configured credential
     /// helper (`credential.helper`) for HTTPS, ssh-agent and `~/.ssh` keys for SSH. Default true.
     pub use_credential_helper: bool,
+    /// Let the credential helper ask the user to sign in (Git Credential Manager opens a window). Off for operations
+    /// the user did not start: only a login that is already saved is used then. Applies to fetches, the only
+    /// operation that runs in the background. Default true.
+    pub interactive: bool,
     /// Set to `true` from another thread to abort; the operation then fails with `GitYasError::Cancelled`.
     pub cancel: Option<&'a AtomicBool>,
     pub progress: Option<&'a dyn Fn(&TransferProgress)>,
@@ -64,6 +68,7 @@ impl<'a> RemoteContext<'a> {
             credentials,
             provider: None,
             use_credential_helper: true,
+            interactive: true,
             cancel: None,
             progress: None,
         }
@@ -76,6 +81,11 @@ impl<'a> RemoteContext<'a> {
 
     pub fn with_credential_helper(mut self, enabled: bool) -> Self {
         self.use_credential_helper = enabled;
+        self
+    }
+
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
         self
     }
 
@@ -99,6 +109,7 @@ impl std::fmt::Debug for RemoteContext<'_> {
         f.debug_struct("RemoteContext")
             .field("provider", &self.provider)
             .field("use_credential_helper", &self.use_credential_helper)
+            .field("interactive", &self.interactive)
             .field("cancelled", &self.is_cancelled())
             .finish_non_exhaustive()
     }

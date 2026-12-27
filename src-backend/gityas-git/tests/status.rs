@@ -430,3 +430,46 @@ fn changes_beside_a_grouped_folder_are_all_listed() {
     assert_eq!(ours, git);
     assert!(state.staged.contains(&delta("tracked/deep/c.txt", DeltaChange::Deleted)));
 }
+
+/// Keeps `path` unreadable for other opens until dropped, as another program holding it would.
+#[cfg(windows)]
+fn lock_file(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_files_are_listed_and_do_not_hide_the_others() {
+    let repo = TestRepo::init();
+    for f in ["locked.txt", "locked_staged.txt", "locked_same.txt", "other.txt", "old.txt"] {
+        repo.write(f, format!("{f}\nsome content\n"));
+    }
+    repo.commit_all("base");
+    repo.write("locked_staged.txt", "staged\n");
+    repo.git(&["add", "locked_staged.txt"]);
+    repo.write("locked_staged.txt", "staged and changed\n");
+    repo.write("locked.txt", "changed\n");
+    repo.write("other.txt", "changed too\n");
+    repo.write("new.txt", "new\n");
+    repo.write("dir/locked_new.txt", "new and locked\n");
+    repo.remove("old.txt");
+    let expected = repo.porcelain();
+    assert_eq!(expected.len(), 6, "{expected:?}");
+
+    let names = ["locked.txt", "locked_staged.txt", "locked_same.txt", "dir/locked_new.txt"];
+    let locks: Vec<_> = names.iter().map(|f| lock_file(&repo.path().join(f))).collect();
+    let git = repo.open();
+    let state = get_status(&git).unwrap();
+    assert_eq!(as_porcelain(&state), expected);
+    let some = [PathBuf::from("locked.txt"), PathBuf::from("dir")];
+    assert_eq!(
+        gityas_git::status::get_status_paths(&git, &some).unwrap(),
+        [
+            delta("dir/locked_new.txt", DeltaChange::Untracked),
+            delta("locked.txt", DeltaChange::Modified)
+        ]
+    );
+    drop(locks);
+    assert_eq!(as_porcelain(&get_status(&git).unwrap()), expected);
+}

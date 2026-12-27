@@ -7,6 +7,7 @@
 //! (and the parts that worked are still emitted); the command's own result is returned.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use gityas_core::diff::{DiffTarget, FileDiff, FileSides, HunkRef};
 use gityas_core::models::{
@@ -62,6 +63,57 @@ fn refresh_after(inner: &Inner, ctx: &SessionCtx, repo: &git2::Repository, what:
     }
 }
 
+/// Runs `op`, which may write the working tree, then turns files it left in their stored form (Git LFS pointers) into
+/// the real ones: libgit2 does not run external filters.
+fn writing_files<T>(
+    inner: &Inner,
+    ctx: &SessionCtx,
+    repo: &mut git2::Repository,
+    op: impl FnOnce(&mut git2::Repository) -> Result<T>,
+) -> Result<T> {
+    let started = SystemTime::now();
+    let result = op(repo);
+    restore_filtered(inner, ctx, repo, started, &[]);
+    result
+}
+
+/// [`writing_files`] for applying `stash@{index}`.
+fn unstashing<T>(
+    inner: &Inner,
+    ctx: &SessionCtx,
+    repo: &mut git2::Repository,
+    index: usize,
+    op: impl FnOnce(&mut git2::Repository) -> Result<T>,
+) -> Result<T> {
+    let stashed = gityas_git::filters::stashed_files(repo, index)?;
+    let started = SystemTime::now();
+    let result = op(repo);
+    restore_filtered(inner, ctx, repo, started, &stashed);
+    result
+}
+
+fn restore_filtered(inner: &Inner, ctx: &SessionCtx, repo: &git2::Repository, started: SystemTime, also: &[(PathBuf, git2::Oid)]) {
+    let warning = match gityas_git::filters::restore_filtered(repo, started, also) {
+        Ok(failed) => match failed.as_slice() {
+            [] => return,
+            [(path, reason), rest @ ..] => {
+                let others = if rest.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {} more", rest.len())
+                };
+                format!(
+                    "Could not get the content of {}{others} (Git LFS or another filter): {reason}",
+                    path.display()
+                )
+            }
+        },
+        Err(err) => format!("Could not run the repository's filters (such as Git LFS): {err}"),
+    };
+    tracing::warn!(repo = %ctx.repo_id, "{warning}");
+    inner.emit_scoped(ctx, gityas_core::AppEvent::Warning(warning));
+}
+
 /// The stored commit signature, or the user-facing "set your signature" error.
 fn required_signature(inner: &Inner) -> Result<CommitSignature> {
     let settings = inner.storage.user().settings()?;
@@ -97,9 +149,12 @@ impl Engine {
     pub async fn commit_staged_files(&self, message: String, description: Option<String>) -> Result<Oid> {
         self.with_repo(move |inner, ctx, repo| {
             let signature = required_signature(inner)?;
-            let oid = commits::commit_staged_files(repo, &signature, &message, description.as_deref())?;
-            refresh_after(inner, ctx, repo, Refresh::HEAD);
-            Ok(oid)
+            // Registered so that Cancel can stop a slow or stuck commit hook.
+            let op = inner.sessions.begin_remote_op(Some(ctx));
+            let result = commits::commit_staged_files_cancellable(repo, &signature, &message, description.as_deref(), Some(op.flag()));
+            // Hooks may have changed files even when they refused the commit.
+            refresh_after(inner, ctx, repo, if result.is_ok() { Refresh::HEAD } else { Refresh::FILES });
+            result
         })
         .await
     }
@@ -118,7 +173,7 @@ impl Engine {
     /// Moves the checked-out branch (or detached HEAD) to `commit`; see [`ResetMode`] for what happens to changes.
     pub async fn reset_to_commit(&self, commit: Oid, mode: ResetMode) -> Result<()> {
         self.with_repo(move |inner, ctx, repo| {
-            commits::reset_to_commit(repo, &commit, mode)?;
+            writing_files(inner, ctx, repo, |repo| commits::reset_to_commit(repo, &commit, mode))?;
             refresh_after(inner, ctx, repo, Refresh::HEAD);
             Ok(())
         })
@@ -151,7 +206,7 @@ impl Engine {
     /// Pushes a local tag to `remote`. No local ref changes, so nothing is refreshed (call
     /// [`Engine::remote_tag_names`] to update a "pushed" indicator).
     pub async fn push_tag(&self, remote: String, name: String) -> Result<()> {
-        self.with_repo(move |inner, ctx, repo| {
+        self.with_repo_remote(move |inner, ctx, repo| {
             with_remote_ctx(inner, ctx, RemoteOp::Push, |rctx| refs::push_tag(repo, &remote, &name, rctx))
         })
         .await
@@ -159,7 +214,7 @@ impl Engine {
 
     /// Deletes a tag on `remote` (the local tag is kept). No local ref changes, nothing is refreshed.
     pub async fn delete_remote_tag(&self, remote: String, name: String) -> Result<()> {
-        self.with_repo(move |inner, ctx, repo| {
+        self.with_repo_remote(move |inner, ctx, repo| {
             with_remote_ctx(inner, ctx, RemoteOp::Push, |rctx| {
                 refs::delete_remote_tag(repo, &remote, &name, rctx)
             })
@@ -189,10 +244,10 @@ impl Engine {
 
     pub async fn checkout(&self, target: CheckoutTarget) -> Result<()> {
         self.with_repo(move |inner, ctx, repo| {
-            match &target {
-                CheckoutTarget::Branch(refname) => branches::checkout_branch(repo, refname).map(drop)?,
-                CheckoutTarget::Commit(oid) => branches::checkout_commit(repo, oid)?,
-            }
+            writing_files(inner, ctx, repo, |repo| match &target {
+                CheckoutTarget::Branch(refname) => branches::checkout_branch(repo, refname).map(drop),
+                CheckoutTarget::Commit(oid) => branches::checkout_commit(repo, oid),
+            })?;
             refresh_after(inner, ctx, repo, Refresh::HEAD);
             Ok(())
         })
@@ -202,7 +257,9 @@ impl Engine {
     /// Creates a local branch at `start` (HEAD when `None`), checking it out when `checkout`. Returns its full ref name.
     pub async fn create_branch(&self, name: String, start: Option<Oid>, checkout: bool) -> Result<String> {
         self.with_repo(move |inner, ctx, repo| {
-            let refname = branches::create_branch(repo, &name, start.as_ref(), checkout)?;
+            let refname = writing_files(inner, ctx, repo, |repo| {
+                branches::create_branch(repo, &name, start.as_ref(), checkout)
+            })?;
             refresh_after(inner, ctx, repo, if checkout { Refresh::HEAD } else { BRANCHES });
             Ok(refname)
         })
@@ -222,7 +279,7 @@ impl Engine {
     }
 
     async fn publish(&self, refname: Option<String>, remote: String, name: String) -> Result<String> {
-        self.with_repo(move |inner, ctx, repo| {
+        self.with_repo_remote(move |inner, ctx, repo| {
             let local = match refname {
                 Some(refname) => refname,
                 None => match commits::get_head(repo)? {
@@ -262,6 +319,11 @@ impl Engine {
     /// `refname` is the full ref name; remote branches are deleted on the remote. Without `force`, a local branch
     /// that isn't merged into its upstream (or HEAD) is refused.
     pub async fn delete_branch(&self, refname: String, force: bool) -> Result<()> {
+        // Only deleting on the remote conflicts with a background fetch.
+        let _paused = match refname.starts_with("refs/remotes/") {
+            true => Some(self.inner.sessions.pause_background_fetch().await),
+            false => None,
+        };
         self.with_repo(move |inner, ctx, repo| {
             if refname.starts_with("refs/heads/") {
                 branches::delete_local_branch(repo, &refname, force)?;
@@ -292,7 +354,9 @@ impl Engine {
     /// first). The new worktree is not opened; register it with `add_repository` to open it.
     pub async fn add_worktree(&self, path: PathBuf, branch: WorktreeBranch) -> Result<Worktree> {
         self.with_repo(move |inner, ctx, repo| {
+            let started = SystemTime::now();
             let added = worktrees::add_worktree(repo, &path, &branch)?;
+            restore_filtered(inner, ctx, &repository::open(&added.path)?, started, &[]);
             refresh_after(inner, ctx, repo, BRANCHES);
             Ok(added)
         })
@@ -316,7 +380,7 @@ impl Engine {
     /// repository without remotes is a no-op, not an error. Then refreshes every ref list (branches, tags, stashes),
     /// so changes made outside GitYas show up too.
     pub async fn fetch(&self, remote: Option<String>) -> Result<FetchSummary> {
-        self.with_repo(move |inner, ctx, repo| {
+        self.with_repo_remote(move |inner, ctx, repo| {
             let summary = with_remote_ctx(inner, ctx, RemoteOp::Fetch, |rctx| {
                 remote::fetch(repo, remote.as_deref(), true, rctx)
             })?;
@@ -331,10 +395,10 @@ impl Engine {
     /// Fetch (pruning) + merge of the branch's upstream into the local branch (`refname` = full local ref name).
     /// Refreshes every ref list, like [`Engine::fetch`].
     pub async fn pull(&self, refname: String) -> Result<PullOutcome> {
-        self.with_repo(move |inner, ctx, repo| {
+        self.with_repo_remote(move |inner, ctx, repo| {
             let signature = optional_signature(inner)?;
             let result = with_remote_ctx(inner, ctx, RemoteOp::Pull, |rctx| {
-                remote::pull(repo, &refname, signature.as_ref(), rctx)
+                writing_files(inner, ctx, repo, |repo| remote::pull(repo, &refname, signature.as_ref(), rctx))
             });
             let what = match &result {
                 Ok(outcome) => ALL_REFS.union(merge_refresh(&outcome.merge)),
@@ -349,9 +413,14 @@ impl Engine {
     }
 
     /// Pushes the branch to its upstream (setting one if missing). Does not push tags (see [`Engine::push_tag`]).
-    pub async fn push(&self, refname: String, force: bool) -> Result<PushOutcome> {
-        self.with_repo(move |inner, ctx, repo| {
-            let outcome = with_remote_ctx(inner, ctx, RemoteOp::Push, |rctx| remote::push_branch(repo, &refname, force, rctx))?;
+    ///
+    /// `force` overwrites the remote branch if it is still at that commit (the upstream as the user saw it when they
+    /// confirmed); otherwise `PushRejected`, so commits nobody here has seen are never deleted.
+    pub async fn push(&self, refname: String, force: Option<Oid>) -> Result<PushOutcome> {
+        self.with_repo_remote(move |inner, ctx, repo| {
+            let outcome = with_remote_ctx(inner, ctx, RemoteOp::Push, |rctx| {
+                remote::push_branch(repo, &refname, force.as_ref(), rctx)
+            })?;
             refresh_after(inner, ctx, repo, Refresh::REMOTE_REFS);
             Ok(outcome)
         })
@@ -362,7 +431,9 @@ impl Engine {
     pub async fn merge(&self, source: String, target: String) -> Result<MergeOutcome> {
         self.with_repo(move |inner, ctx, repo| {
             let signature = optional_signature(inner)?;
-            let outcome = remote::merge_branch(repo, &source, &target, signature.as_ref())?;
+            let outcome = writing_files(inner, ctx, repo, |repo| {
+                remote::merge_branch(repo, &source, &target, signature.as_ref())
+            })?;
             refresh_after(inner, ctx, repo, merge_refresh(&outcome));
             Ok(outcome)
         })
@@ -377,7 +448,7 @@ impl Engine {
 
     pub async fn abort_merge(&self) -> Result<AbortMergeOutcome> {
         self.with_repo(|inner, ctx, repo| {
-            let outcome = remote::abort_merge(repo)?;
+            let outcome = writing_files(inner, ctx, repo, |repo| remote::abort_merge(repo))?;
             refresh_after(inner, ctx, repo, Refresh::FILES);
             Ok(outcome)
         })
@@ -431,15 +502,18 @@ impl Engine {
         self.files_op(move |repo| worktree::discard_hunk(repo, &file, &hunk)).await
     }
 
-    /// A working-tree/index mutation followed by a `GitFilesChanged` refresh.
+    /// A working-tree/index mutation followed by a `GitFilesChanged` refresh, also when it fails part-way: some of
+    /// the files may have changed before the error. A stale hunk or a bare repository is refused before anything is.
     async fn files_op<F>(&self, op: F) -> Result<()>
     where
         F: FnOnce(&git2::Repository) -> Result<()> + Send + 'static,
     {
         self.with_repo(move |inner, ctx, repo| {
-            op(repo)?;
-            refresh_after(inner, ctx, repo, Refresh::FILES);
-            Ok(())
+            let result = writing_files(inner, ctx, repo, |repo| op(repo));
+            if !(repo.is_bare() || matches!(result, Err(GitYasError::StaleHunk))) {
+                refresh_after(inner, ctx, repo, Refresh::FILES);
+            }
+            result
         })
         .await
     }
@@ -450,7 +524,9 @@ impl Engine {
     pub async fn stash_files(&self, files: Vec<Delta>, message: Option<String>, include_untracked: bool) -> Result<()> {
         self.with_repo(move |inner, ctx, repo| {
             let signature = required_signature(inner)?;
-            worktree::stash_files(repo, &signature, &files, message.as_deref(), include_untracked)?;
+            writing_files(inner, ctx, repo, |repo| {
+                worktree::stash_files(repo, &signature, &files, message.as_deref(), include_untracked)
+            })?;
             refresh_after(inner, ctx, repo, Refresh::FILES.union(STASH_REF));
             Ok(())
         })
@@ -462,7 +538,10 @@ impl Engine {
     pub async fn stash_all(&self, message: Option<String>, include_untracked: bool) -> Result<()> {
         self.with_repo(move |inner, ctx, repo| {
             let signature = required_signature(inner)?;
-            match worktree::create_stash(repo, &signature, message.as_deref(), include_untracked)? {
+            let stashed = writing_files(inner, ctx, repo, |repo| {
+                worktree::create_stash(repo, &signature, message.as_deref(), include_untracked)
+            })?;
+            match stashed {
                 Some(_) => {
                     refresh_after(inner, ctx, repo, Refresh::FILES.union(STASH_REF));
                     Ok(())
@@ -480,7 +559,7 @@ impl Engine {
     /// Applies `stash@{index}` (the stash is kept). Conflicts are an outcome, not an error.
     pub async fn apply_stash(&self, index: usize) -> Result<StashApplyOutcome> {
         self.with_repo(move |inner, ctx, repo| {
-            let outcome = stash::apply_stash(repo, index, false)?;
+            let outcome = unstashing(inner, ctx, repo, index, |repo| stash::apply_stash(repo, index, false))?;
             refresh_after(inner, ctx, repo, Refresh::FILES);
             Ok(outcome)
         })
@@ -490,7 +569,7 @@ impl Engine {
     /// Applies and drops the stash; on conflicts the stash is kept.
     pub async fn pop_stash(&self, index: usize) -> Result<StashApplyOutcome> {
         self.with_repo(move |inner, ctx, repo| {
-            let outcome = stash::pop_stash(repo, index)?;
+            let outcome = unstashing(inner, ctx, repo, index, |repo| stash::pop_stash(repo, index))?;
             let what = match outcome {
                 StashApplyOutcome::Applied => Refresh::FILES.union(STASH_REF),
                 StashApplyOutcome::Conflicts { .. } => Refresh::FILES,

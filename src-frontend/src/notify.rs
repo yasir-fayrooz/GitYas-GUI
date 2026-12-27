@@ -1,8 +1,8 @@
 //! Toasts and the notification log.
 //!
-//! Bottom-right stack, max 3 visible, newest on top; success/info auto-dismiss after 4 s, warnings 8 s, errors
-//! stay until dismissed; hover pauses the timer; optional single action button. The ‹BELL› popover lists the last
-//! 50 notifications of the session.
+//! Bottom-right stack, max 3 visible, newest on top; every toast goes away after [`LIFETIME`] seconds on screen;
+//! hover pauses the timer; optional single action button. The ‹BELL› popover lists the last 50 notifications of the
+//! session.
 
 use std::collections::VecDeque;
 
@@ -22,14 +22,6 @@ pub enum Level {
 }
 
 impl Level {
-    fn lifetime(self) -> Option<f64> {
-        match self {
-            Level::Success | Level::Info => Some(4.0),
-            Level::Warning => Some(8.0),
-            Level::Error => None,
-        }
-    }
-
     fn icon(self) -> &'static str {
         match self {
             Level::Success => icon::CHECK_CIRCLE,
@@ -70,8 +62,8 @@ pub struct Toast {
     pub title: String,
     pub detail: Option<String>,
     pub action: Option<ToastAction>,
-    /// Seconds of visible (un-hovered) time left; `None` = until dismissed.
-    remaining: Option<f64>,
+    /// Seconds of visible (un-hovered) time left.
+    remaining: f64,
 }
 
 /// One entry of the bell log.
@@ -88,10 +80,16 @@ pub struct Notifications {
     toasts: Vec<Toast>,
     log: VecDeque<LogEntry>,
     next_id: u64,
+    /// When the toasts last aged (egui time); `None` while there are none.
+    aged_at: Option<f64>,
     /// An error arrived since the bell popover was last opened (red dot on the bell).
     pub unread_errors: bool,
 }
 
+/// Seconds a toast stays on screen.
+const LIFETIME: f64 = 4.0;
+/// How often the toasts age while nothing else redraws the window.
+const TICK: f64 = 0.25;
 const MAX_VISIBLE: usize = 3;
 const MAX_LOG: usize = 50;
 const WIDTH: f32 = 380.0;
@@ -116,7 +114,7 @@ impl Notifications {
             title,
             detail,
             action,
-            remaining: level.lifetime(),
+            remaining: LIFETIME,
         });
     }
 
@@ -161,12 +159,26 @@ impl Notifications {
         self.unread_errors = false;
     }
 
-    /// Speed mode: no toast stays longer than `timed` seconds (errors, which otherwise stay until dismissed, at most
-    /// `sticky`), since the small panel has no room to keep them around.
-    pub fn cap_lifetimes(&mut self, timed: f64, sticky: f64) {
-        for toast in &mut self.toasts {
-            let cap = if toast.level.lifetime().is_some() { timed } else { sticky };
-            toast.remaining = Some(toast.remaining.map_or(cap, |left| left.min(cap)));
+    /// Speed mode: no toast except errors stays longer than `secs`, since the small panel has no room to keep them
+    /// around.
+    pub fn cap_lifetimes(&mut self, secs: f64) {
+        for toast in self.toasts.iter_mut().filter(|t| t.level != Level::Error) {
+            toast.remaining = toast.remaining.min(secs);
+        }
+    }
+
+    /// Ages the toasts by the time since the last call (once per frame) and wakes the window for the next one.
+    ///
+    /// Measured on the clock: egui's `stable_dt` is a guess of one 60 Hz frame whenever the window was idle, which
+    /// made toasts last many times longer than they should.
+    pub(crate) fn age(&mut self, ctx: &egui::Context, hovered: Option<u64>) {
+        let now = ctx.input(|i| i.time);
+        // Capped, so toasts do not run out unseen while a minimised window draws nothing.
+        let dt = self.aged_at.map_or(0.0, |at| (now - at).clamp(0.0, 2.0 * TICK));
+        self.tick(dt, hovered);
+        self.aged_at = (!self.toasts.is_empty()).then_some(now);
+        if self.aged_at.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(TICK));
         }
     }
 
@@ -177,11 +189,9 @@ impl Notifications {
             if Some(toast.id) == hovered || !visible.contains(&toast.id) {
                 continue;
             }
-            if let Some(left) = toast.remaining.as_mut() {
-                *left -= dt;
-            }
+            toast.remaining -= dt;
         }
-        self.toasts.retain(|t| t.remaining.is_none_or(|left| left > 0.0));
+        self.toasts.retain(|t| t.remaining > 0.0);
     }
 
     fn dismiss(&mut self, id: u64) -> Option<Toast> {
@@ -194,7 +204,6 @@ impl Notifications {
 pub fn show_toasts(ui: &mut Ui, app: &mut GitYasApp) {
     let ctx = ui.ctx().clone();
     let p = theme::palette(&ctx);
-    let dt = f64::from(ctx.input(|i| i.stable_dt)).min(0.1);
     let mut hovered = None;
     let mut dismissed = None;
     let mut clicked_action = None;
@@ -268,10 +277,7 @@ pub fn show_toasts(ui: &mut Ui, app: &mut GitYasApp) {
     if let Some(id) = dismissed {
         app.notify.dismiss(id);
     }
-    app.notify.tick(dt, hovered);
-    if app.notify.toasts.iter().any(|t| t.remaining.is_some()) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    }
+    app.notify.age(&ctx, hovered);
 }
 
 /// The status bar ‹BELL› popover body: the session's notification log.
@@ -320,14 +326,39 @@ mod tests {
         n.warning("careful", None);
         assert!(n.unread_errors);
         assert_eq!(n.log().count(), 3);
-        n.tick(5.0, None);
-        // Success expired, warning (8 s) and error (sticky) remain.
-        let titles: Vec<&str> = n.toasts().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles, ["Could not push", "careful"]);
-        n.tick(5.0, None);
-        assert_eq!(n.toasts().count(), 1);
+        n.tick(3.9, None);
+        assert_eq!(n.toasts().count(), 3);
+        n.tick(0.2, None);
+        assert_eq!(n.toasts().count(), 0, "warnings and errors go away too");
+        assert_eq!(n.log().count(), 3, "but stay in the log");
         n.clear_log();
         assert!(!n.unread_errors && n.log().next().is_none());
+    }
+
+    #[test]
+    fn toasts_age_by_the_clock_when_the_window_is_idle() {
+        let ctx = egui::Context::default();
+        let mut n = Notifications::default();
+        n.error("Could not push", &GitYasError::Auth("rejected".into()));
+        let frame = |n: &mut Notifications, time: f64| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| n.age(ui.ctx(), None)).textures_delta.clear();
+        };
+        // One frame every 250 ms, as when only the toast's own timer wakes the window.
+        for i in 0..16 {
+            frame(&mut n, 100.0 + f64::from(i) * TICK);
+        }
+        assert_eq!(n.toasts().count(), 1, "3.75 s");
+        frame(&mut n, 104.0);
+        assert_eq!(n.toasts().count(), 0, "4 s");
+        // A toast shown after a long quiet time starts with its full time.
+        n.info("later");
+        frame(&mut n, 500.0);
+        frame(&mut n, 500.25);
+        assert_eq!(n.toasts().count(), 1);
     }
 
     #[test]

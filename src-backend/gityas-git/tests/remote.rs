@@ -164,7 +164,7 @@ fn push_existing_upstream_and_first_push_sets_upstream() {
     let fx = Fixture::new();
     let creds = NoCredentials;
     let c2 = commit_file(&fx.work, "b", "b\n", "c2");
-    let out = remote::push_branch(&fx.work, "refs/heads/main", false, &ctx(&creds)).unwrap();
+    let out = remote::push_branch(&fx.work, "refs/heads/main", None, &ctx(&creds)).unwrap();
     assert_eq!(out.remote, "origin");
     assert_eq!(out.remote_ref, "refs/heads/main");
     assert!(!out.upstream_set);
@@ -173,12 +173,12 @@ fn push_existing_upstream_and_first_push_sets_upstream() {
     fx.work
         .tag_lightweight("v1", &fx.work.find_object(c2, None).unwrap(), false)
         .unwrap();
-    remote::push_branch(&fx.work, "refs/heads/main", false, &ctx(&creds)).unwrap();
+    remote::push_branch(&fx.work, "refs/heads/main", None, &ctx(&creds)).unwrap();
     assert!(fx.remote().find_reference("refs/tags/v1").is_err());
 
     // A new branch without upstream.
     gityas_git::branches::create_branch(&fx.work, "new", None, true).unwrap();
-    let out = remote::push_branch(&fx.work, "refs/heads/new", false, &ctx(&creds)).unwrap();
+    let out = remote::push_branch(&fx.work, "refs/heads/new", None, &ctx(&creds)).unwrap();
     assert!(out.upstream_set);
     assert_eq!(
         git(fx.work.workdir().unwrap(), &["rev-parse", "--abbrev-ref", "new@{upstream}"]).trim(),
@@ -197,11 +197,36 @@ fn push_non_fast_forward_is_rejected_then_force_works() {
     raw_push(&other, "refs/heads/main:refs/heads/main");
     let mine = commit_file(&fx.work, "m", "m\n", "mine");
 
-    let err = remote::push_branch(&fx.work, "refs/heads/main", false, &ctx(&creds)).unwrap_err();
+    let err = remote::push_branch(&fx.work, "refs/heads/main", None, &ctx(&creds)).unwrap_err();
     assert!(matches!(&err, GitYasError::PushRejected(m) if m.contains("pull")), "{err:?}");
     assert_ne!(fx.remote().refname_to_id("refs/heads/main").unwrap(), mine);
 
-    remote::push_branch(&fx.work, "refs/heads/main", true, &ctx(&creds)).unwrap();
+    let theirs = oid(fx.remote().refname_to_id("refs/heads/main").unwrap());
+    remote::push_branch(&fx.work, "refs/heads/main", Some(&theirs), &ctx(&creds)).unwrap();
+    assert_eq!(fx.remote().refname_to_id("refs/heads/main").unwrap(), mine);
+}
+
+#[test]
+fn force_push_never_deletes_commits_that_were_not_seen() {
+    let fx = Fixture::new();
+    let creds = NoCredentials;
+    let seen = oid(head_oid(&fx.work));
+    let other = fx.other_clone("other");
+    let theirs = commit_file(&other, "o", "o\n", "theirs");
+    raw_push(&other, "refs/heads/main:refs/heads/main");
+    // Rewritten history, so only a force push would do.
+    let base = fx.work.head().unwrap().peel_to_commit().unwrap();
+    let mine = base.amend(Some("HEAD"), None, None, None, Some("amended"), None).unwrap();
+
+    let push = |seen: &gityas_core::Oid| remote::push_branch(&fx.work, "refs/heads/main", Some(seen), &ctx(&creds));
+    let err = push(&seen).unwrap_err();
+    assert!(matches!(&err, GitYasError::PushRejected(m) if m.contains("not seen")), "{err:?}");
+    assert_eq!(fx.remote().refname_to_id("refs/heads/main").unwrap(), theirs);
+
+    // A fetch in the background does not count as having seen them: the caller says what was shown.
+    remote::fetch(&fx.work, None, false, &ctx(&creds)).unwrap();
+    assert!(push(&seen).is_err());
+    push(&oid(theirs)).unwrap();
     assert_eq!(fx.remote().refname_to_id("refs/heads/main").unwrap(), mine);
 }
 
@@ -210,11 +235,11 @@ fn push_errors() {
     let fx = Fixture::new();
     let creds = NoCredentials;
     assert!(matches!(
-        remote::push_branch(&fx.work, "refs/remotes/origin/main", false, &ctx(&creds)),
+        remote::push_branch(&fx.work, "refs/remotes/origin/main", None, &ctx(&creds)),
         Err(GitYasError::InvalidInput(_))
     ));
     assert!(matches!(
-        remote::push_branch(&fx.work, "refs/heads/missing", false, &ctx(&creds)),
+        remote::push_branch(&fx.work, "refs/heads/missing", None, &ctx(&creds)),
         Err(GitYasError::NotFound(_))
     ));
     // No remotes at all.
@@ -222,7 +247,7 @@ fn push_errors() {
     let lonely = init(tmp.path());
     commit_file(&lonely, "a", "a\n", "c");
     assert!(matches!(
-        remote::push_branch(&lonely, "refs/heads/main", false, &ctx(&creds)),
+        remote::push_branch(&lonely, "refs/heads/main", None, &ctx(&creds)),
         Err(GitYasError::InvalidInput(m)) if m.contains("no remotes")
     ));
     // Unborn branch.
@@ -230,7 +255,7 @@ fn push_errors() {
     let unborn = init(tmp2.path());
     unborn.remote("origin", &file_url(&fx.remote_path)).unwrap();
     assert!(matches!(
-        remote::push_branch(&unborn, "refs/heads/main", false, &ctx(&creds)),
+        remote::push_branch(&unborn, "refs/heads/main", None, &ctx(&creds)),
         Err(GitYasError::NotFound(_))
     ));
     // Several remotes, no upstream, no origin: must choose.
@@ -239,7 +264,7 @@ fn push_errors() {
     commit_file(&multi, "a", "a\n", "c");
     multi.remote("a", &file_url(&fx.remote_path)).unwrap();
     multi.remote("b", &file_url(&fx.remote_path)).unwrap();
-    assert!(remote::push_branch(&multi, "refs/heads/main", false, &ctx(&creds)).is_err());
+    assert!(remote::push_branch(&multi, "refs/heads/main", None, &ctx(&creds)).is_err());
     assert_eq!(remote::default_remote(&fx.work).unwrap(), "origin");
 }
 
@@ -249,7 +274,7 @@ fn push_from_detached_head_pushes_the_named_branch() {
     let creds = NoCredentials;
     let c2 = commit_file(&fx.work, "b", "b\n", "c2");
     fx.work.set_head_detached(c2).unwrap();
-    remote::push_branch(&fx.work, "refs/heads/main", false, &ctx(&creds)).unwrap();
+    remote::push_branch(&fx.work, "refs/heads/main", None, &ctx(&creds)).unwrap();
     assert_eq!(fx.remote().refname_to_id("refs/heads/main").unwrap(), c2);
 }
 
@@ -442,7 +467,7 @@ fn rejected_token_on_push_and_clone_terminates() {
         let ctx = RemoteContext::new(&creds)
             .with_provider(Some(Provider::Gitlab))
             .with_credential_helper(false);
-        let push = remote::push_branch(&repo, "refs/heads/main", false, &ctx).unwrap_err();
+        let push = remote::push_branch(&repo, "refs/heads/main", None, &ctx).unwrap_err();
         let clone = gityas_git::repository::clone(&url, &tmp.path().join("c"), &ctx).err().unwrap();
         (push, clone)
     });

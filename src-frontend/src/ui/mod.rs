@@ -12,8 +12,10 @@
 //! | `side`, `context_bar`, `git_actions`, `status_bar`, this file | layout that calls into the modules above (`side`: the pinned Changes panel and the right-hand drawer; `context_bar`: the profile switcher, the git actions and the Settings gear; `git_actions`: Fetch / Pull / Push / Stash / Pop) |
 //! | `splash`, `changelog`, `markdown` | update splash screen, What's new dialog and its Markdown renderer |
 //! | `profiles` | profile switcher, New / Rename profile dialogs, switching the engine to another profile |
+//! | `busy` | loading overlay that blocks the window while a big operation runs |
 //! | `speed` | speed mode | compact always-on-top keyboard panel (stage / commit / push / branches / stash / tag) |
 
+pub mod busy;
 pub mod changelog;
 pub mod context_bar;
 pub mod diff;

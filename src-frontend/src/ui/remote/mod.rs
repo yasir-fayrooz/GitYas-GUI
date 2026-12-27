@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use gityas_core::models::{FetchSummary, MergeOutcome, RemoteOp, shorten_refname};
-use gityas_core::{AppEvent, GitYasError};
+use gityas_core::{AppEvent, GitYasError, Oid};
 
 use crate::app::GitYasApp;
 use crate::dialogs::{self, Confirm};
@@ -216,14 +216,25 @@ pub fn push(app: &mut GitYasApp, refname: String) {
         return;
     }
     let local = shorten_refname(&refname).to_owned();
-    let (has_upstream, remotes, upstream, behind) = match app.store.repo.as_ref() {
+    let (has_upstream, remotes, upstream, behind, seen) = match app.store.repo.as_ref() {
         Some(repo) => {
             let branch = repo.local_branches.iter().find(|b| b.refname == refname);
             let has_upstream = (repo.loaded.local_branches && repo.loaded.remotes).then(|| branch.is_some_and(|b| b.has_upstream()));
             let behind = branch.filter(|b| b.has_upstream() && !b.upstream_gone).map_or(0, |b| b.behind);
-            (has_upstream, repo.remotes.clone(), branch.and_then(|b| b.upstream.clone()), behind)
+            // The commit the upstream is at as far as the user can tell: all that a force push may overwrite.
+            let seen = branch.and_then(|b| b.upstream_refname.as_ref()).and_then(|upstream| {
+                let upstream = repo.remote_branches.iter().find(|b| &b.refname == upstream)?;
+                upstream.target.clone()
+            });
+            (
+                has_upstream,
+                repo.remotes.clone(),
+                branch.and_then(|b| b.upstream.clone()),
+                behind,
+                seen,
+            )
         }
-        None => (None, Vec::new(), None, 0),
+        None => (None, Vec::new(), None, 0, None),
     };
     match text::push_plan(has_upstream, &remotes) {
         PushPlan::NoRemote => {
@@ -255,29 +266,30 @@ pub fn push(app: &mut GitYasApp, refname: String) {
                 .cloned()
                 .unwrap_or_else(|| "origin".into());
             let upstream = upstream.unwrap_or_else(|| format!("{default_remote}/{local}"));
-            if behind > 0 {
+            if let Some(seen) = seen.filter(|_| behind > 0) {
                 // The upstream has commits this branch doesn't (e.g. after a reset): a normal push would be
                 // rejected, so offer to overwrite the remote branch instead.
-                confirm_force_push(app, refname, local, upstream, behind);
+                confirm_force_push(app, refname, local, upstream, behind, seen);
             } else {
-                run_push(app, refname, local, upstream, false);
+                run_push(app, refname, local, upstream, None);
             }
         }
     }
 }
 
-fn confirm_force_push(app: &mut GitYasApp, refname: String, local: String, upstream: String, behind: usize) {
+fn confirm_force_push(app: &mut GitYasApp, refname: String, local: String, upstream: String, behind: usize, seen: Oid) {
     let body = text::force_push_body(&local, &upstream, behind);
     let warning = text::force_push_warning(&upstream, behind);
     app.confirm(
         Confirm::new("Force push", body, "Force push", move |app| {
-            run_push(app, refname, local, upstream, true)
+            run_push(app, refname, local, upstream, Some(seen))
         })
         .with_warning(warning),
     );
 }
 
-fn run_push(app: &mut GitYasApp, refname: String, local: String, upstream: String, force: bool) {
+fn run_push(app: &mut GitYasApp, refname: String, local: String, upstream: String, force: Option<Oid>) {
+    let forced = force.is_some();
     app.remote_ui.set_target(RemoteOp::Push, local.clone());
     let pull_ref = refname.clone();
     app.bridge.run(
@@ -289,20 +301,23 @@ fn run_push(app: &mut GitYasApp, refname: String, local: String, upstream: Strin
                 Ok(outcome) => {
                     let remote_branch = shorten_refname(&outcome.remote_ref).to_owned();
                     let message = text::push_message(&local, &outcome.remote, &remote_branch, outcome.upstream_set);
-                    app.notify.success(if force {
+                    app.notify.success(if forced {
                         message.replacen("Pushed", "Force pushed", 1)
                     } else {
                         message
                     });
                 }
-                Err(err) => report_push_error(app, &local, &upstream, pull_ref, &err),
+                Err(err) => report_push_error(app, &local, &upstream, pull_ref, forced, &err),
             }
         },
     );
 }
 
-fn report_push_error(app: &mut GitYasApp, local: &str, upstream: &str, refname: String, err: &GitYasError) {
-    if matches!(err, GitYasError::PushRejected(_)) {
+fn report_push_error(app: &mut GitYasApp, local: &str, upstream: &str, refname: String, forced: bool, err: &GitYasError) {
+    if forced && matches!(err, GitYasError::PushRejected(_)) {
+        app.notify
+            .error_with_action(text::force_rejected_title(upstream), err, ToastAction::new("Fetch", fetch_all));
+    } else if matches!(err, GitYasError::PushRejected(_)) {
         app.notify.error_with_action(
             text::rejected_title(upstream),
             err,
@@ -483,7 +498,7 @@ fn start_publish(app: &mut GitYasApp, dialog: &PushDialog) {
                     app.remote_ui.push_dialog = None;
                     let upstream = format!("{msg_remote}/{msg_name}");
                     let refname = format!("refs/heads/{local}");
-                    report_push_error(app, &local, &upstream, refname, &err);
+                    report_push_error(app, &local, &upstream, refname, false, &err);
                 }
             }
         },
@@ -579,31 +594,52 @@ pub fn banner(ui: &mut Ui, app: &mut GitYasApp) {
     }
 }
 
+/// The remote operation running now.
+pub struct RunningProgress {
+    pub key: &'static str,
+    /// "Fetching origin… 45 %".
+    pub label: String,
+}
+
+/// The running fetch / pull / push the latest progress report belongs to; else the first running one.
+pub fn running_progress(app: &GitYasApp) -> Option<RunningProgress> {
+    let running: Vec<(&'static str, RemoteOp)> = REMOTE_TASKS
+        .into_iter()
+        .zip([RemoteOp::Fetch, RemoteOp::Pull, RemoteOp::Push])
+        .filter(|(key, _)| app.bridge.is_running(key))
+        .collect();
+    let reported = app.store.progress.as_ref().and_then(|(_, pr)| {
+        let (key, _) = running.iter().find(|(_, op)| *op == pr.op)?;
+        Some((*key, pr.op, pr.percent))
+    });
+    let (key, op, percent) = reported.or_else(|| running.first().map(|(key, op)| (*key, *op, None)))?;
+    Some(RunningProgress {
+        key,
+        label: text::progress_label(op, app.remote_ui.target(op), percent),
+    })
+}
+
+/// Cancels the running remote operations.
+pub fn cancel(app: &GitYasApp) {
+    let signalled = app.bridge.engine().cancel_remote_operation();
+    tracing::debug!(signalled, "cancel remote operation");
+}
+
 /// Right side of the status bar: running remote operation with progress and `[Cancel]` (laid out right to left).
 pub fn status_progress(ui: &mut Ui, app: &mut GitYasApp) {
     let p = theme::pal(ui);
-    let running: Vec<RemoteOp> = REMOTE_TASKS
-        .iter()
-        .zip([RemoteOp::Fetch, RemoteOp::Pull, RemoteOp::Push])
-        .filter(|(key, _)| app.bridge.is_running(key))
-        .map(|(_, op)| op)
-        .collect();
-    if let Some(&first) = running.first() {
-        // The latest progress report, if it belongs to a running operation; else the first running one.
-        let progress = app.store.progress.as_ref().map(|(_, p)| p).filter(|pr| running.contains(&pr.op));
-        let op = progress.map_or(first, |pr| pr.op);
-        let label = text::progress_label(op, app.remote_ui.target(op), progress.and_then(|pr| pr.percent));
+    if let Some(running) = running_progress(app) {
         if ui
             .small_button("Cancel")
             .on_hover_text("Cancel the running remote operation")
             .clicked()
         {
-            let signalled = app.bridge.engine().cancel_remote_operation();
-            tracing::debug!(signalled, "cancel remote operation");
+            cancel(app);
         }
-        let resp = ui.label(RichText::new(label).small().color(p.text_muted));
-        if let Some(pr) = progress.filter(|pr| !pr.message.is_empty()) {
-            resp.on_hover_text(&pr.message);
+        let resp = ui.label(RichText::new(running.label).small().color(p.text_muted));
+        let message = app.store.progress.as_ref().map_or("", |(_, pr)| pr.message.as_str());
+        if !message.is_empty() {
+            resp.on_hover_text(message);
         }
         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
         return;

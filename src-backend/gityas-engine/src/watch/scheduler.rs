@@ -5,11 +5,14 @@
 //!   pushes fresh state); each next one is a period after the previous tick started, so a slow fetch or a suspended
 //!   laptop never causes a burst of catch-up fetches.
 //! * Each tick fetches every remote (`fetch_remote` per remote, configured refspecs, pruning refs deleted on the
-//!   remote) under the command lock, with the repository's provider and the engine's credentials, registered via
-//!   `begin_remote_op(Some(&ctx))` so a session switch aborts it. A tick is skipped while another remote operation of
-//!   this session (a user fetch / pull / push) is in flight. No remotes: nothing to do.
+//!   remote) **without** the command lock, so other commands never wait for the network, with the repository's
+//!   provider and the engine's credentials. It is registered via `begin_background_fetch`: a session switch or a
+//!   remote operation the user starts aborts it, and a tick is skipped while such an operation is in flight. Only the
+//!   refresh afterwards takes the lock. No remotes: nothing to do.
 //! * Every result is awaited and logged (never discarded). Refs updated → `Refresh::REMOTE_REFS`. Background
 //!   fetches report no `RemoteProgress` (a progress bar every minute would be noise).
+//! * Nobody asked for these fetches, so they never open a sign-in window: git's credential helper may only return a
+//!   login it has saved (`RemoteContext::interactive` off).
 //! * **Auth back-off:** a remote whose fetch fails with `GitYasError::Auth` [`MAX_AUTH_FAILURES`] times in a row is
 //!   no longer fetched in the background for the rest of the session, and one `AppEvent::Warning` says so. Any
 //!   success resets the count. Reopening the repository (e.g. after setting a token) starts a fresh scheduler.
@@ -28,7 +31,7 @@ use tokio::time::Instant;
 
 use crate::Inner;
 use crate::refresh::{Refresh, refresh_blocking};
-use crate::session::SessionCtx;
+use crate::session::{RemoteOpGuard, SessionCtx};
 
 /// Consecutive authentication failures after which a remote is no longer fetched in the background.
 pub(crate) const MAX_AUTH_FAILURES: u32 = 3;
@@ -96,16 +99,34 @@ async fn run(inner: Arc<Inner>, ctx: SessionCtx) {
             () = tokio::time::sleep_until(last + period) => {}
         }
         last = Instant::now();
-        if inner.sessions.has_remote_op(ctx.generation) {
+        let Some((op, running)) = inner.sessions.begin_background_fetch(&ctx) else {
             tracing::debug!(repo = %ctx.repo_id, "background fetch skipped: a remote operation is in flight");
             continue;
-        }
+        };
         let skip = backoff.disabled().clone();
-        let results = inner
-            .with_session_repo(&ctx, move |inner, ctx, repo| fetch_all(inner, ctx, repo, &skip))
-            .await;
+        let (fetch_inner, fetch_ctx) = (Arc::clone(&inner), ctx.clone());
+        let fetch = inner.blocking(move || {
+            let _running = running;
+            fetch_all(&fetch_inner, &fetch_ctx, &op, &skip)
+        });
+        let results = tokio::select! {
+            biased;
+            // The cancelled fetch may need a moment to notice; a session switch does not wait for it.
+            () = ctx.cancel.cancelled() => break,
+            results = fetch => results,
+        };
         match results {
             Ok(results) => {
+                if results.iter().any(|(_, r)| r.as_ref().is_ok_and(|f| !f.updated.is_empty()))
+                    && let Err(err) = inner
+                        .with_session_repo(&ctx, |inner, ctx, repo| refresh_blocking(inner, ctx, repo, Refresh::REMOTE_REFS))
+                        .await
+                {
+                    if err == GitYasError::Cancelled {
+                        break;
+                    }
+                    tracing::warn!(repo = %ctx.repo_id, "refresh after background fetch failed: {err}");
+                }
                 for (remote, result) in &results {
                     log_result(&ctx, remote, result);
                     if backoff.record(remote, result) {
@@ -113,13 +134,16 @@ async fn run(inner: Arc<Inner>, ctx: SessionCtx) {
                             &ctx,
                             AppEvent::Warning(format!(
                                 "Background fetch of remote \"{remote}\" stopped after {MAX_AUTH_FAILURES} failed \
-                                 sign-ins. Check the access token, then reopen the repository."
+                                 sign-ins. Use Fetch to sign in, or check the access token in Settings, then reopen \
+                                 the repository."
                             )),
                         );
                     }
                 }
             }
-            Err(GitYasError::Cancelled) => break,
+            Err(GitYasError::Cancelled) if ctx.is_cancelled() => break,
+            // The user's own operation took over (or they pressed Cancel): on with the next tick.
+            Err(GitYasError::Cancelled) => tracing::debug!(repo = %ctx.repo_id, "background fetch interrupted"),
             Err(err) => tracing::warn!(repo = %ctx.repo_id, "background fetch failed: {err}"),
         }
     }
@@ -145,38 +169,25 @@ pub(super) fn current_provider(inner: &Inner, ctx: &SessionCtx) -> Option<gityas
     }
 }
 
-/// One tick, blocking, under the command lock: fetches each remote not in `skip`, then refreshes remote refs if
-/// anything moved. `Err(Cancelled)` as soon as the session is switched away.
-fn fetch_all(
-    inner: &Inner,
-    ctx: &SessionCtx,
-    repo: &mut git2::Repository,
-    skip: &HashSet<String>,
-) -> Result<Vec<(String, Result<RemoteFetch>)>> {
-    let names: Vec<String> = gityas_git::repository::remote_names(repo)?
+/// One tick, blocking, without the command lock: fetches each remote not in `skip`. `Err(Cancelled)` as soon as `op`
+/// is cancelled.
+fn fetch_all(inner: &Inner, ctx: &SessionCtx, op: &RemoteOpGuard, skip: &HashSet<String>) -> Result<Vec<(String, Result<RemoteFetch>)>> {
+    let repo = gityas_git::repository::open(&ctx.path)?;
+    let names: Vec<String> = gityas_git::repository::remote_names(&repo)?
         .into_iter()
         .filter(|n| !skip.contains(n))
         .collect();
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let op = inner.sessions.begin_remote_op(Some(ctx));
     let remote_ctx = RemoteContext::new(&*inner.credentials)
         .with_provider(current_provider(inner, ctx))
+        .with_interactive(false)
         .with_cancel(op.flag());
     let mut results = Vec::with_capacity(names.len());
     for name in names {
-        let result = gityas_git::remote::fetch_remote(repo, &name, true, &remote_ctx);
+        let result = gityas_git::remote::fetch_remote(&repo, &name, true, &remote_ctx);
         if matches!(result, Err(GitYasError::Cancelled)) {
             return Err(GitYasError::Cancelled);
         }
         results.push((name, result));
-    }
-    drop(op);
-    if results.iter().any(|(_, r)| r.as_ref().is_ok_and(|f| !f.updated.is_empty()))
-        && let Err(err) = refresh_blocking(inner, ctx, repo, Refresh::REMOTE_REFS)
-    {
-        tracing::warn!(repo = %ctx.repo_id, "refresh after background fetch failed: {err}");
     }
     Ok(results)
 }

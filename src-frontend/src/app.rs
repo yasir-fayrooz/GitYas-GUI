@@ -6,7 +6,7 @@
 //! after it (an update may restart the app first).
 //!
 //! Frame order: drain engine events → run command completions → global shortcuts → chrome (tab bar, context bar,
-//! banner, status bar) → Changes panel and drawer → centre → dialogs → toasts.
+//! banner, status bar) → Changes panel and drawer → centre → dialogs → toasts → loading overlay.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -469,6 +469,7 @@ impl GitYasApp {
         }
         self.pump();
         self.sync_theme(ui.ctx());
+        ui::busy::block_keys(ui.ctx(), self);
         ui::speed::poll(ui.ctx(), self);
         // Global shortcuts are off while any modal (confirmation, settings, a dialog) is open; the modal's own keys
         // (Enter / Esc) still work. `top_modal_layer` is last frame's, which is what the user is looking at.
@@ -482,6 +483,8 @@ impl GitYasApp {
                 dialogs::show_confirm(&ctx, self);
                 if self.speed.expanded() {
                     crate::notify::show_toasts(ui, self);
+                    // The collapsed bar has no room for it; its spinner shows instead.
+                    ui::busy::show(&ctx, self);
                 }
                 ui::pointer_cursor(&ctx);
                 return;
@@ -525,6 +528,7 @@ impl GitYasApp {
         ui::show_dialogs(&ctx, self);
         dialogs::show_confirm(&ctx, self);
         crate::notify::show_toasts(ui, self);
+        ui::busy::show(&ctx, self);
         ui::side::dismiss_details(&ctx, self, details, center);
         ui::pointer_cursor(&ctx);
     }
@@ -542,6 +546,23 @@ fn window_on_screen(window: &str) -> bool {
     width.is_some_and(|w| w >= 200.0) && x.is_none_or(|x| x > -30_000.0)
 }
 
+/// Takes the links clicked this frame (Markdown previews, What's new) from egui. eframe opens links only with its
+/// `links` feature, and would open any scheme; previews show whatever a repository contains, so links go through
+/// [`gityas_platform::open_url`], which accepts web addresses only.
+fn take_opened_links(ctx: &egui::Context) -> Vec<String> {
+    let mut urls = Vec::new();
+    ctx.output_mut(|output| {
+        output.commands.retain(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => {
+                urls.push(open.url.clone());
+                false
+            }
+            _ => true,
+        });
+    });
+    urls
+}
+
 impl eframe::App for GitYasApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         let p = if visuals.dark_mode { &theme::DARK } else { &theme::LIGHT };
@@ -550,6 +571,11 @@ impl eframe::App for GitYasApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.frame(ui);
+        for url in take_opened_links(ui.ctx()) {
+            if let Err(err) = gityas_platform::open_url(&url) {
+                self.notify.error("Could not open the link", &err);
+            }
+        }
         if let Err(err) = self.file_drag.start(frame) {
             tracing::warn!("could not drag files out: {err}");
         }
@@ -582,6 +608,23 @@ mod tests {
 
     use super::*;
     use crate::testutil::{TestApp, temp_repo, write_file};
+
+    #[test]
+    fn a_clicked_markdown_link_is_taken_from_the_frame() {
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, clicked: &mut Vec<String>| {
+                crate::ui::markdown::show(ui, "See [the docs](https://example.com/docs).");
+                clicked.extend(take_opened_links(ui.ctx()));
+                assert!(take_opened_links(ui.ctx()).is_empty(), "taken once");
+            },
+            Vec::new(),
+        );
+        harness.run();
+        assert!(harness.state().is_empty());
+        harness.get_by_label("the docs").click();
+        harness.run();
+        assert_eq!(harness.state(), &["https://example.com/docs"]);
+    }
 
     #[test]
     fn overlapping_settings_saves_reload_once_the_last_finishes() {

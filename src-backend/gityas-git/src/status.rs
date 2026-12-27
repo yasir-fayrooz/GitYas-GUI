@@ -13,6 +13,8 @@
 //! * on Windows, a directory junction (or directory symlink) that holds tracked files is walked like a plain
 //!   directory, as Git for Windows does; libgit2 alone reports it as an untracked link with everything under it
 //!   deleted (see [`follow_linked_dirs`]);
+//! * a file that cannot be read (locked by another program) does not hide the others: a tracked one is listed as
+//!   modified, an untracked one as untracked (see [`without_unreadable`]);
 //! * both lists are sorted by path bytes, then by change kind, so the order is deterministic on every platform
 //!   (libgit2 sorts case-insensitively on case-insensitive filesystems).
 //!
@@ -125,26 +127,40 @@ pub fn get_status<R: GixRepo + ?Sized>(repo: &R) -> Result<FileState> {
         pathspec_without(&repo, &index, &workdir, &grouped)
     };
     let rewrites = gix::diff::Rewrites::default();
-    let platform = repo
-        .status(gix::progress::Discard)
-        .map_err(gix_error)?
-        .index(index.into())
-        .untracked_files(gix::status::UntrackedFiles::Files)
-        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
-        .index_worktree_rewrites(Some(rewrites))
-        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites));
-    let mut state = FileState::default();
-    let mut staged_changes = Vec::new();
-    for item in platform.into_iter(patterns).map_err(gix_error)? {
-        match item.map_err(gix_error)? {
-            gix::status::Item::IndexWorktree(item) => {
-                if let Some(delta) = worktree_delta(&item) {
-                    state.unstaged.push(delta);
-                }
+    let scan = |index: gix::worktree::IndexPersistedOrInMemory, worktree_rewrites: Option<gix::diff::Rewrites>| -> Result<_> {
+        let platform = repo
+            .status(gix::progress::Discard)
+            .map_err(gix_error)?
+            .index(index)
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+            .index_worktree_rewrites(worktree_rewrites)
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites));
+        let mut unstaged = Vec::new();
+        let mut staged_changes = Vec::new();
+        for item in platform.into_iter(patterns.iter().cloned()).map_err(gix_error)? {
+            match item.map_err(gix_error)? {
+                gix::status::Item::IndexWorktree(item) => unstaged.extend(worktree_delta(&item)),
+                gix::status::Item::TreeIndex(change) => staged_changes.push(change),
             }
-            gix::status::Item::TreeIndex(change) => staged_changes.push(change),
         }
-    }
+        Ok((unstaged, staged_changes))
+    };
+    let (unstaged, staged_changes) = match scan(index.clone().into(), Some(rewrites)) {
+        Ok(found) => found,
+        Err(err) => {
+            // Without pairing renames, which reads untracked files: git itself never pairs those either.
+            let (readable, locked) = without_unreadable(&index, &workdir, None);
+            tracing::debug!(files = locked.len(), "status without files that cannot be read: {err}");
+            let (mut unstaged, staged) = scan(readable.into(), None).map_err(|_| err)?;
+            unstaged.extend(locked);
+            (unstaged, staged)
+        }
+    };
+    let mut state = FileState {
+        staged: Vec::new(),
+        unstaged,
+    };
     // A conflicted path is listed once, in `unstaged`.
     let conflicted: std::collections::HashSet<std::path::PathBuf> = state
         .unstaged
@@ -428,21 +444,80 @@ pub fn get_status_paths<R: GixRepo + ?Sized>(repo: &R, paths: &[std::path::PathB
         .iter()
         .map(|p| format!(":(literal){}", p.to_string_lossy().replace('\\', "/")).into())
         .collect();
-    let platform = repo
-        .status(gix::progress::Discard)
-        .map_err(gix_error)?
-        .untracked_files(gix::status::UntrackedFiles::Files)
-        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
-        .index_worktree_rewrites(None);
-    let mut out = Vec::new();
-    for item in platform.into_index_worktree_iter(patterns).map_err(gix_error)? {
-        if let Some(delta) = worktree_delta(&item.map_err(gix_error)?) {
-            out.push(delta);
+    let index = repo.index_or_empty().map_err(gix_error)?;
+    let scan = |index: gix::worktree::IndexPersistedOrInMemory| -> Result<Vec<Delta>> {
+        let platform = repo
+            .status(gix::progress::Discard)
+            .map_err(gix_error)?
+            .index(index)
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+            .index_worktree_rewrites(None);
+        let mut out = Vec::new();
+        for item in platform.into_index_worktree_iter(patterns.iter().cloned()).map_err(gix_error)? {
+            out.extend(worktree_delta(&item.map_err(gix_error)?));
         }
-    }
+        Ok(out)
+    };
+    let mut out = match scan(index.clone().into()) {
+        Ok(out) => out,
+        Err(err) => {
+            let (readable, locked) = without_unreadable(&index, gix_workdir(&repo)?, Some(paths));
+            let mut out = scan(readable.into()).map_err(|_| err)?;
+            out.extend(locked);
+            out
+        }
+    };
     sort_deltas(&mut out);
     out.dedup();
     Ok(out)
+}
+
+/// For a status that failed because a file cannot be read (another program has it locked, or access is denied): the
+/// index with those tracked files marked so that the status skips them, and what to list for them: the ones whose
+/// size or time differs from the index are modified, as far as anyone can tell (git lists them too). `paths`: only look there.
+fn without_unreadable(
+    index: &gix::index::File,
+    workdir: &std::path::Path,
+    paths: Option<&[std::path::PathBuf]>,
+) -> (gix::index::File, Vec<Delta>) {
+    use gix::index::entry::{Flags, Mode, Stage};
+    let written = index.timestamp();
+    let mut readable = index.clone();
+    let mut locked = Vec::new();
+    for (entry, copy) in index.entries().iter().zip(readable.entries_mut()) {
+        if entry.stage() != Stage::Unconflicted || !(entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE) {
+            continue;
+        }
+        let path = path_from_bytes(entry.path(index));
+        if paths.is_some_and(|paths| !paths.iter().any(|p| path.starts_with(p))) {
+            continue;
+        }
+        let full = workdir.join(&path);
+        let Some(meta) = std::fs::symlink_metadata(&full).ok().filter(std::fs::Metadata::is_file) else {
+            continue;
+        };
+        let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let same = time.is_some_and(|time| {
+            u64::from(entry.stat.size) == meta.len()
+                && u64::from(entry.stat.mtime.secs) == time.as_secs()
+                && entry.stat.mtime.nsecs == time.subsec_nanos()
+        });
+        // The status reads changed files, and unchanged ones as new as the index itself, to be sure.
+        let recent = time.is_none_or(|time| i64::try_from(time.as_secs()).is_ok_and(|s| s >= written.unix_seconds()));
+        if (!same || recent) && !can_read(&full) {
+            copy.flags.insert(Flags::ASSUME_VALID);
+            if !same {
+                locked.push(Delta::new(path, DeltaChange::Modified));
+            }
+        }
+    }
+    (readable, locked)
+}
+
+/// The whole file can be read (a lock may cover only part of it).
+fn can_read(full: &std::path::Path) -> bool {
+    std::fs::File::open(full).is_ok_and(|mut file| std::io::copy(&mut file, &mut std::io::sink()).is_ok())
 }
 
 /// `rel` (repository-relative) or one of its parent directories is a directory link (a Windows junction or
@@ -646,7 +721,10 @@ fn follow_linked_dirs(workdir: &Path, unstaged: &mut Vec<Delta>) -> Result<()> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(DeltaChange::Deleted),
                 Err(err) => return Err(err.into()),
                 Ok(meta) if meta.is_dir() => Some(DeltaChange::Typechange),
-                Ok(meta) => tracked_file_changed(repo, workdir, entry, &path, &meta)?.then_some(DeltaChange::Modified),
+                // Unreadable (locked): listed, like everywhere else.
+                Ok(meta) => tracked_file_changed(repo, workdir, entry, &path, &meta)
+                    .unwrap_or(true)
+                    .then_some(DeltaChange::Modified),
             };
             if let Some(change) = change {
                 unstaged.push(Delta {

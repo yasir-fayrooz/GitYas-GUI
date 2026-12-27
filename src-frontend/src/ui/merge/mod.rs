@@ -29,8 +29,8 @@ use crate::dialogs::Confirm;
 pub use model::MergeModel;
 
 const TASK_LOAD: TaskKey = "merge.load";
-const TASK_SAVE: TaskKey = "merge.save";
-const TASK_ACTION: TaskKey = "merge.action";
+pub const TASK_SAVE: TaskKey = "merge.save";
+pub const TASK_ACTION: TaskKey = "merge.action";
 
 /// Per-tab state: the open path and its editor (survives tab switches).
 #[derive(Default)]

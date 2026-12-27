@@ -6,7 +6,8 @@
 //! libgit2 (`git2`) does everything that writes the working tree or index, and push. History functions take
 //! either repository type ([`gitoxide::GixRepo`]).
 //!
-//! The `git` CLI is never run for repository operations outside `#[cfg(test)]`. Fetch / clone run the programs a
+//! The `git` CLI is never run for repository operations outside `#[cfg(test)]`, except to run the repository's own
+//! hooks ([`hooks`]); external filters such as Git LFS ([`filters`]) are the programs the user configured. Fetch / clone run the programs a
 //! transport needs, as git does: the system `ssh` for SSH remotes, `git upload-pack` for local-path remotes, and
 //! the configured credential helpers; when `ssh` or `git` is missing they fall back to libgit2. Conversions into
 //! `gityas_core` models are free functions here (the orphan rule keeps them out of `gityas-core`).
@@ -25,8 +26,10 @@ pub mod commits;
 pub mod config;
 pub mod convert;
 pub mod diff;
+pub mod filters;
 pub mod gitoxide;
 pub mod history;
+mod hooks;
 pub mod merge;
 pub mod refs;
 pub mod refscan;

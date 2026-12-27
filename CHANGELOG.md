@@ -12,6 +12,40 @@ How to write it:
   [links](https://example.com) and code blocks.
 - Write for users, not for the commit log: what they can now do, what behaves differently, what is fixed.
 
+## [1.3.1] - 2026-12-27
+
+### Added
+
+- **Loading overlay for big operations.** When switching or merging branches, staging, stashing or similar takes more
+  than a moment, GitYas shows what it is doing and blocks other actions until it is done. Fetch, Pull and Push get a
+  few seconds before it appears, and can be cancelled from it.
+- **Git LFS works.** Large files tracked with Git LFS are committed as pointers and uploaded when you push, and
+  switching branches brings back the real files. Other filters set up in `.gitattributes` work too.
+- **Commit and push hooks run.** `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit` and `pre-push` run as
+  they do with Git, except for merge commits. If a hook refuses a commit or push, GitYas shows its message. This needs
+  Git to be installed.
+
+### Changed
+
+- **Notifications go away on their own after 4 seconds**, warnings and errors included. Rest the pointer on one to keep
+  it; the bell in the bottom-left corner still lists them all.
+
+### Fixed
+
+- **The background fetch no longer blocks the app.** Staging, diffs and commits used to wait until it was done, up to
+  30 seconds on a bad connection. Cancelling a fetch from a server that does not answer is quick now, too.
+- **One locked file no longer hides your changes.** When another program had a changed file open, the list of changes
+  could stop updating or never load. The file is now listed with the others.
+- **Force push never deletes commits you haven't seen.** If someone pushed since your last fetch, GitYas stops and asks
+  you to fetch first.
+- **Links in Markdown previews and What's new open in your browser.**
+- **Discarded files no longer stay in the list.** With Windows line endings (`core.autocrlf`), files you discarded could
+  still show as changed. Files already stuck like that go away when you discard them again.
+- **No more surprise sign-in windows.** The background fetch only uses a login that is already saved. Git's sign-in
+  window opens only for something you start yourself, such as Fetch, Pull or Push.
+- **The GitHub token link opens the right page.** It now goes to classic personal access tokens instead of
+  fine-grained ones, which GitYas does not support.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

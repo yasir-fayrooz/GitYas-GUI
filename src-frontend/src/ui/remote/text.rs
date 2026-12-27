@@ -219,6 +219,11 @@ pub fn rejected_title(upstream: &str) -> String {
     format!("Push rejected: {upstream} has new commits. Pull first.")
 }
 
+/// A force push refused because the remote branch moved since the user confirmed what it would remove.
+pub fn force_rejected_title(upstream: &str) -> String {
+    format!("Force push stopped: {upstream} has commits you haven't seen")
+}
+
 /// Toast title for an authentication failure: "GitHub rejected the token", "Couldn't sign in to GitHub" (no token
 /// linked, and git's saved credentials were missing or rejected).
 pub fn auth_title(err: &GitYasError, provider: Option<Provider>, connected: bool, fallback: &str) -> String {

@@ -280,8 +280,19 @@ pub fn resolve_conflict(repo: &Repository, path: &Path, content: &str) -> Result
         let mode = conflict.our.as_ref().or(conflict.their.as_ref()).map(|e| e.mode);
         set_executable(&full, mode == Some(MODE_EXEC))?;
     }
-    index.add_path(path).map_err(git_error)?;
+    stage(repo, &mut index, path)?;
     index.write().map_err(git_error)
+}
+
+/// `git add <path>` for a conflicted path, through its external filter (Git LFS) if it has one.
+fn stage(repo: &Repository, index: &mut git2::Index, path: &Path) -> Result<()> {
+    let Some(cleaned) = crate::filters::clean(repo, [path])?.remove(path) else {
+        return index.add_path(path).map_err(git_error);
+    };
+    let mode = (2..=3).find_map(|stage| index.get_path(path, stage)).map(|e| e.mode);
+    // Unlike `add_path`, adding an entry leaves the conflict stages.
+    index.conflict_remove(path).map_err(git_error)?;
+    index.add(&cleaned.entry(path, mode)?).map_err(git_error)
 }
 
 #[cfg(unix)]
@@ -319,7 +330,7 @@ pub fn mark_resolved(repo: &Repository, paths: &[PathBuf]) -> Result<()> {
                     path.display()
                 )));
             }
-            Ok(_) => index.add_path(path).map_err(git_error)?,
+            Ok(_) => stage(repo, &mut index, path)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 index.conflict_remove(path).map_err(git_error)?;
                 index.remove_path(path).map_err(git_error)?;

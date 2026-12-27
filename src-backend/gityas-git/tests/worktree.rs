@@ -6,7 +6,7 @@ mod worktree_support;
 
 use gityas_core::GitYasError;
 use gityas_core::diff::HunkRef;
-use gityas_core::models::DeltaChange;
+use gityas_core::models::{DeltaChange, FileState};
 use gityas_git::status::get_status;
 use gityas_git::worktree::{discard_files, discard_hunk, stage_files, stage_hunk, unstage_files, unstage_hunk};
 use worktree_support::{TestRepo, delta, hunk_refs, renamed, split_cli_diff};
@@ -161,6 +161,49 @@ fn discard_files_matches_git_restore_and_clean() {
     assert_eq!(ours.porcelain(), oracle.porcelain());
     assert_eq!(ours.read("a.txt"), b"staged\n", "staged content survives a discard");
     assert!(!ours.path().join("junk.txt").exists());
+}
+
+/// `core.autocrlf=true` (the Git for Windows default): files committed with LF come back with CRLF, so their size no
+/// longer matches the one in the index. They must not stay listed as modified.
+#[test]
+fn discarded_files_leave_the_status_when_line_endings_are_converted() {
+    let repo = TestRepo::init();
+    for i in 0..5 {
+        repo.write(format!("f{i}.txt"), numbered(10));
+    }
+    repo.commit_all("base");
+    repo.git(&["config", "core.autocrlf", "true"]);
+    for i in 0..4 {
+        repo.write(format!("f{i}.txt"), edit_lines(10, &[(2, "CHANGED")]));
+    }
+    repo.remove("f4.txt");
+
+    let r = repo.open();
+    let changes = get_status(&r).unwrap().unstaged;
+    assert_eq!(changes.len(), 5);
+    discard_files(&r, &changes).unwrap();
+    assert!(repo.read("f0.txt").windows(2).any(|w| w == b"\r\n"), "checked out with CRLF");
+    assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
+
+    // A file already left behind like that (restored, stale size in the index) goes away with another discard.
+    repo.write("f0.txt", numbered(10));
+    assert_eq!(get_status(&repo.open()).unwrap().unstaged, [delta("f0.txt", DeltaChange::Modified)]);
+    discard_files(&repo.open(), &[delta("f0.txt", DeltaChange::Modified)]).unwrap();
+    assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
+}
+
+#[test]
+fn discarding_the_last_hunk_leaves_the_status_when_line_endings_are_converted() {
+    let repo = TestRepo::init();
+    repo.write("f.txt", numbered(10));
+    repo.commit_all("base");
+    repo.git(&["config", "core.autocrlf", "true"]);
+    repo.write("f.txt", edit_lines(10, &[(2, "CHANGED")]));
+
+    let r = repo.open();
+    let file = delta("f.txt", DeltaChange::Modified);
+    discard_hunk(&r, &file, &hunk_refs(&r, &file, false)[0]).unwrap();
+    assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
 }
 
 #[test]

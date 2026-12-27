@@ -9,13 +9,16 @@
 //! * **Stale events are dropped.** Repo-scoped events go through [`Inner::emit_scoped`], which drops them once the
 //!   session they were computed for is cancelled or replaced. The frontend's `repo` filter is the second guard.
 //! * **Background tasks** (watchers, fetch scheduler) hold an `Arc<Inner>` and a [`SessionCtx`] clone, stop when
-//!   `ctx.cancel` fires, and never take the command lock for long (the scheduler's fetch takes it like any command).
+//!   `ctx.cancel` fires, and never hold the command lock while they wait for the network: the scheduler's fetch runs
+//!   without it, so staging, diffs and commits go on meanwhile. A remote operation the user starts takes its place
+//!   ([`Engine::with_repo_remote`]), so two operations never update the same remote-tracking refs.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gityas_core::{AppEvent, GitYasError, Provider, RepoId, Result};
+use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +69,8 @@ struct RemoteOpEntry {
     flag: Arc<AtomicBool>,
     /// Session generation the operation belongs to; `None` for clone (not tied to a session).
     generation: Option<u64>,
+    /// The scheduler's fetch: gives way to operations the user starts.
+    background: bool,
 }
 
 #[derive(Default)]
@@ -75,6 +80,8 @@ pub(crate) struct SessionState {
     active: Mutex<Option<Session>>,
     generation: AtomicU64,
     remote_ops: Mutex<Vec<RemoteOpEntry>>,
+    /// Held while a background fetch runs, and by the user's remote operations so that none starts meanwhile.
+    background_fetch: Arc<tokio::sync::Mutex<()>>,
     /// Set by `Engine::shutdown`; no new session may be installed afterwards.
     shut_down: AtomicBool,
 }
@@ -169,10 +176,43 @@ impl SessionState {
 
     /// Registers a remote operation. Pass `&guard.flag()` to `RemoteContext::with_cancel`. `ctx: None` for clone.
     pub(crate) fn begin_remote_op(self: &Arc<Self>, ctx: Option<&SessionCtx>) -> RemoteOpGuard {
+        self.register_op(ctx, false)
+    }
+
+    /// Registers a background fetch of `ctx`; `None` while the user's own remote operation (or a previous
+    /// background fetch that is still winding down) runs. Keep both guards until the fetch is over.
+    pub(crate) fn begin_background_fetch(self: &Arc<Self>, ctx: &SessionCtx) -> Option<(RemoteOpGuard, OwnedMutexGuard<()>)> {
+        if self.has_remote_op(ctx.generation) {
+            return None;
+        }
+        // Registered before taking the lock: `pause_background_fetch` can always see whom to cancel.
+        let op = self.register_op(Some(ctx), true);
+        let running = Arc::clone(&self.background_fetch).try_lock_owned().ok()?;
+        Some((op, running))
+    }
+
+    /// Cancels a background fetch in flight and waits until it is over; none starts while the guard is held.
+    pub(crate) async fn pause_background_fetch(&self) -> OwnedMutexGuard<()> {
+        let lock = Arc::clone(&self.background_fetch).lock_owned();
+        tokio::pin!(lock);
+        loop {
+            for op in self::lock(&self.remote_ops).iter().filter(|op| op.background) {
+                op.flag.store(true, Ordering::SeqCst);
+            }
+            // Again after a moment, for a fetch that registered just after the loop above.
+            tokio::select! {
+                guard = &mut lock => return guard,
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+    }
+
+    fn register_op(self: &Arc<Self>, ctx: Option<&SessionCtx>, background: bool) -> RemoteOpGuard {
         let flag = Arc::new(AtomicBool::new(ctx.is_some_and(SessionCtx::is_cancelled)));
         lock(&self.remote_ops).push(RemoteOpEntry {
             flag: Arc::clone(&flag),
             generation: ctx.map(|c| c.generation),
+            background,
         });
         RemoteOpGuard {
             state: Arc::clone(self),
@@ -286,6 +326,17 @@ impl Engine {
                 f(&inner, &ctx, &mut repo)
             })
             .await
+    }
+
+    /// [`Engine::with_repo`] for commands that talk to a remote: a background fetch in flight is stopped first, and
+    /// none starts until `f` is done.
+    pub(crate) async fn with_repo_remote<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Inner, &SessionCtx, &mut git2::Repository) -> Result<T> + Send + 'static,
+    {
+        let _paused = self.inner.sessions.pause_background_fetch().await;
+        self.with_repo(f).await
     }
 
     /// Like [`Engine::with_repo`] but without an active session requirement: runs `f` under the command lock
