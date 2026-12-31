@@ -12,6 +12,16 @@ How to write it:
   [links](https://example.com) and code blocks.
 - Write for users, not for the commit log: what they can now do, what behaves differently, what is fixed.
 
+## [1.3.2] - 2026-12-31
+
+### Fixed
+
+- **Files without real changes no longer get stuck in the list.** Files that differ only by line endings that Git
+  converts (`core.autocrlf` or `.gitattributes`) could show the same lines removed and added, or "No file changes", and
+  come back after every discard. They are no longer listed.
+- **No more "It isn't merged" warning for branches merged on GitHub or GitLab.** Deleting a local branch now also
+  recognizes merges on the remote's main branch that you have fetched but not pulled, including squash and rebase merges.
+
 ## [1.3.1] - 2026-12-27
 
 ### Added

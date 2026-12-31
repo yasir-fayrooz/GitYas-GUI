@@ -29,20 +29,20 @@ const MODE_EXEC: u32 = 0o100_755;
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
 /// The names of the configured filter drivers.
-fn drivers(repo: &gix::Repository) -> Result<HashSet<BString>> {
+pub(crate) fn drivers(repo: &gix::Repository) -> Result<HashSet<BString>> {
     let options = gix::filter::Pipeline::options(repo).map_err(gix_error)?;
     Ok(options.drivers.into_iter().map(|d| d.name).collect())
 }
 
 /// Looks up which paths have a filter with a configured driver.
-struct Lookup<'repo> {
+pub(crate) struct Lookup<'repo> {
     drivers: HashSet<BString>,
     stack: gix::AttributeStack<'repo>,
     found: gix::attrs::search::Outcome,
 }
 
 impl<'repo> Lookup<'repo> {
-    fn new(repo: &'repo gix::Repository, index: &gix::index::State, drivers: HashSet<BString>) -> Result<Self> {
+    pub(crate) fn new(repo: &'repo gix::Repository, index: &gix::index::State, drivers: HashSet<BString>) -> Result<Self> {
         let stack = repo
             .attributes_only(index, gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping)
             .map_err(gix_error)?;
@@ -50,7 +50,7 @@ impl<'repo> Lookup<'repo> {
         Ok(Self { drivers, stack, found })
     }
 
-    fn is_filtered(&mut self, path: &Path) -> Result<bool> {
+    pub(crate) fn is_filtered(&mut self, path: &Path) -> Result<bool> {
         self.found.reset();
         self.stack
             .at_path(path, None)
@@ -130,7 +130,7 @@ fn file_mode(_meta: &std::fs::Metadata, existing: Option<u32>) -> u32 {
 
 /// Records the size and time of the real file, so the next status and checkout see an unchanged file without
 /// running the filter.
-fn set_stat(entry: &mut git2::IndexEntry, meta: &std::fs::Metadata) {
+pub(crate) fn set_stat(entry: &mut git2::IndexEntry, meta: &std::fs::Metadata) {
     // git keeps the low 32 bits of a size.
     entry.file_size = (meta.len() & u64::from(u32::MAX)) as u32;
     if let Some(time) = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()) {

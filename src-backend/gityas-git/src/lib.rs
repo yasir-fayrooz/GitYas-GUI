@@ -37,6 +37,7 @@ pub mod remote;
 pub mod repository;
 pub mod stash;
 pub mod status;
+mod untouched;
 pub mod worktree;
 pub mod worktrees;
 

@@ -17,6 +17,8 @@ use crate::gitoxide::{self, GixRepo};
 use crate::remote::{RemoteContext, push_refspecs};
 use crate::repository::{ensure_clean_state, ensure_not_bare, fresh_index, head_tree, ref_exists};
 
+mod merged;
+
 /// What [`checkout_branch`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutOutcome {
@@ -711,8 +713,6 @@ pub fn checkout_commit(repo: &Repository, commit: &Oid) -> Result<()> {
     repo.set_head_detached(commit.id()).map_err(git_error)
 }
 
-/// Deletes a local branch. Without `force`, refuses unless the branch is merged into its upstream (if it has one)
-/// or into HEAD (like `git branch -d`). The checked-out branch (here or in another worktree) is never deleted.
 /// Renames local branch `refname` (`refs/heads/x`) to `new_name` and returns the new full ref name. Like
 /// `git branch -m`: HEAD follows when it is the checked-out branch, and its config (upstream) and reflog move with it.
 /// Fails on an invalid name or an existing branch; renaming to the current name is a no-op.
@@ -735,6 +735,9 @@ pub fn rename_local_branch(repo: &Repository, refname: &str, new_name: &str) -> 
     Ok(format!("refs/heads/{new_name}"))
 }
 
+/// Deletes a local branch. Without `force`, refuses unless the branch is merged into its upstream (if it has one)
+/// or into HEAD (like `git branch -d`), or was merged on a remote, squashed and rebased merges included (see
+/// [`merged`]). The checked-out branch (here or in another worktree) is never deleted.
 pub fn delete_local_branch(repo: &Repository, refname: &str, force: bool) -> Result<()> {
     let short = refname
         .strip_prefix("refs/heads/")
@@ -749,7 +752,7 @@ pub fn delete_local_branch(repo: &Repository, refname: &str, force: bool) -> Res
         )));
     }
     if !force && let Some(tip) = branch.get().target() {
-        let base = match crate::remote::upstream_refname(repo, refname)?.map(|u| repo.refname_to_id(&u)) {
+        let upstream_or_head = match crate::remote::upstream_refname(repo, refname)?.map(|u| repo.refname_to_id(&u)) {
             Some(Ok(oid)) => Some(oid),
             _ => match repo.head() {
                 Ok(h) => h.target(),
@@ -757,13 +760,13 @@ pub fn delete_local_branch(repo: &Repository, refname: &str, force: bool) -> Res
                 Err(e) => return Err(git_error(e)),
             },
         };
-        let merged = match base {
+        let merged = match upstream_or_head {
             Some(base) => {
                 base == tip || gitoxide::is_ancestor(&*repo.gix()?, gitoxide::oid_from_git2(tip)?, gitoxide::oid_from_git2(base)?)?
             }
             None => false,
         };
-        if !merged {
+        if !merged && !merged::is_merged_elsewhere(repo, tip).map_err(git_error)? {
             return Err(GitYasError::NotMerged(short.to_string()));
         }
     }

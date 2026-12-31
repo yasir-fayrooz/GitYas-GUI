@@ -21,10 +21,13 @@ use git2::Repository;
 use git2::build::CheckoutBuilder;
 use gityas_core::models::{Delta, DeltaChange};
 use gityas_core::{GitYasError, Result};
+use gix::bstr::ByteSlice;
 
 use crate::commits::head_commit;
 use crate::git_error;
+use crate::gitoxide::GixRepo;
 use crate::status::ensure_workdir;
+use crate::untouched::Untouched;
 
 mod hunks;
 mod stash;
@@ -227,21 +230,28 @@ pub fn discard_files(repo: &Repository, files: &[Delta]) -> Result<()> {
 }
 
 /// Records the current size and time of `paths` in the index where their content matches it (`git update-index
-/// --refresh`). A discard can write a file with another size than the index has, for example CRLF instead of LF
+/// --refresh`) or is what a checkout writes for it (as `git checkout` does; see [`crate::untouched`]). A discard can write a file with another size than the index has, for example CRLF instead of LF
 /// with `core.autocrlf`, and the status reports a different size as modified without comparing the content. The
 /// discard itself is done by then, so a failure (the index is locked) is only logged.
 fn refresh_index_stat(repo: &Repository, paths: &[PathBuf]) {
+    let Some(workdir) = repo.workdir() else { return };
     let refresh = || -> std::result::Result<(), git2::Error> {
         let mut index = repo.index()?;
         index.read(false)?;
+        let gix_repo = repo.gix().map_err(|e| git2::Error::from_str(&e.to_string()))?;
+        let mut untouched = Untouched::new(&gix_repo);
         for path in paths {
-            let Some(before) = index.get_path(path, 0) else { continue };
+            let Some(mut before) = index.get_path(path, 0) else { continue };
             // Adding hashes the file through the filters; anything but the same content must not end up staged.
             let same = index.add_path(path).is_ok()
                 && index
                     .get_path(path, 0)
                     .is_some_and(|after| after.id == before.id && after.mode == before.mode);
             if !same {
+                let as_written = gix::ObjectId::try_from(before.id.as_bytes()).is_ok_and(|id| untouched.check(before.path.as_bstr(), &id));
+                if as_written && let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) {
+                    crate::filters::set_stat(&mut before, &meta);
+                }
                 index.add(&before)?;
             }
         }

@@ -418,6 +418,79 @@ fn delete_local_branch_safe_and_force() {
     assert!(branches::delete_local_branch(&fx.work, "refs/remotes/origin/main", true).is_err());
 }
 
+/// A branch `topic` with two commits, pushed, then merged on the server by `merge` (run in another clone, on `main`)
+/// and deleted there. The local clone has fetched that, but `main` is not pulled.
+fn merged_on_the_server(merge: impl Fn(&std::path::Path)) -> Fixture {
+    let fx = Fixture::new();
+    branches::create_branch(&fx.work, "topic", None, true).unwrap();
+    commit_file(&fx.work, "t.txt", "1\n", "topic 1");
+    commit_file(&fx.work, "t.txt", "1\n2\n", "topic 2");
+    raw_push(&fx.work, "refs/heads/topic:refs/heads/topic");
+    let work = fx.work.workdir().unwrap();
+    git(work, &["fetch", "-q"]);
+    git(work, &["branch", "-q", "--set-upstream-to=origin/topic", "topic"]);
+    branches::checkout_branch(&fx.work, "refs/heads/main").unwrap();
+
+    let other = fx.other_clone("server");
+    let dir = other.workdir().unwrap();
+    commit_file(&other, "other.txt", "o\n", "someone else's work");
+    merge(dir);
+    git(dir, &["push", "-q", "origin", "main", ":topic"]);
+    git(work, &["fetch", "-q", "--prune"]);
+    assert!(fx.work.find_reference("refs/remotes/origin/topic").is_err());
+    fx
+}
+
+#[test]
+fn branch_merged_on_the_server_is_deleted_without_force() {
+    let merge = |dir: &std::path::Path| drop(git(dir, &["merge", "-q", "--no-ff", "--no-edit", "origin/topic"]));
+    let squash = |dir: &std::path::Path| {
+        git(dir, &["merge", "-q", "--squash", "origin/topic"]);
+        git(dir, &["commit", "-qm", "topic (#1)"]);
+    };
+    let rebase = |dir: &std::path::Path| drop(git(dir, &["cherry-pick", "main..origin/topic"]));
+    // The same lines changed again on main since: merging the branch now would conflict.
+    let more = |dir: &std::path::Path| {
+        std::fs::write(dir.join("t.txt"), "rewritten\n").unwrap();
+        git(dir, &["commit", "-qam", "later work"]);
+    };
+    type Step<'a> = &'a dyn Fn(&std::path::Path);
+    let cases: [(&str, Step<'_>); 3] = [("merge", &merge), ("squash", &squash), ("rebase", &rebase)];
+    for (name, how) in cases {
+        for later in [false, true] {
+            let fx = merged_on_the_server(|dir| {
+                how(dir);
+                if later {
+                    more(dir);
+                }
+            });
+            branches::delete_local_branch(&fx.work, "refs/heads/topic", false)
+                .unwrap_or_else(|e| panic!("{name}, changed later: {later}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn branch_with_work_missing_on_the_server_is_still_refused() {
+    let refused = |fx: &Fixture| {
+        let result = branches::delete_local_branch(&fx.work, "refs/heads/topic", false);
+        assert!(matches!(result, Err(GitYasError::NotMerged(_))), "{result:?}");
+    };
+    // Deleted without merging.
+    refused(&merged_on_the_server(|_| {}));
+    // Only the first commit was taken over.
+    refused(&merged_on_the_server(|dir| drop(git(dir, &["cherry-pick", "origin/topic~1"]))));
+    // Squashed, but a commit was added locally afterwards.
+    let fx = merged_on_the_server(|dir| {
+        git(dir, &["merge", "-q", "--squash", "origin/topic"]);
+        git(dir, &["commit", "-qm", "topic (#1)"]);
+    });
+    branches::checkout_branch(&fx.work, "refs/heads/topic").unwrap();
+    commit_file(&fx.work, "late.txt", "x\n", "never pushed");
+    branches::checkout_branch(&fx.work, "refs/heads/main").unwrap();
+    refused(&fx);
+}
+
 #[test]
 fn rename_local_branch_moves_head_and_upstream() {
     let fx = Fixture::new();

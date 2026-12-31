@@ -15,6 +15,8 @@
 //!   deleted (see [`follow_linked_dirs`]);
 //! * a file that cannot be read (locked by another program) does not hide the others: a tracked one is listed as
 //!   modified, an untracked one as untracked (see [`without_unreadable`]);
+//! * a file whose line endings differ from the stored ones only as a checkout or `git add` converts them is not
+//!   listed: there is nothing to stage or discard (see [`crate::untouched`]);
 //! * both lists are sorted by path bytes, then by change kind, so the order is deterministic on every platform
 //!   (libgit2 sorts case-insensitively on case-insensitive filesystems).
 //!
@@ -35,6 +37,7 @@ use gityas_core::{GitYasError, Result};
 
 use crate::git_error;
 use crate::gitoxide::{GixRepo, gix_error};
+use crate::untouched::Untouched;
 
 /// Repository-relative path from raw git path bytes (`DiffFile::path_bytes`, `StatusEntry::path_bytes`).
 /// On Unix the bytes are kept exactly, so non-UTF-8 paths survive a round trip into git2 again. Elsewhere git
@@ -138,9 +141,10 @@ pub fn get_status<R: GixRepo + ?Sized>(repo: &R) -> Result<FileState> {
             .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites));
         let mut unstaged = Vec::new();
         let mut staged_changes = Vec::new();
+        let mut untouched = Untouched::new(&repo);
         for item in platform.into_iter(patterns.iter().cloned()).map_err(gix_error)? {
             match item.map_err(gix_error)? {
-                gix::status::Item::IndexWorktree(item) => unstaged.extend(worktree_delta(&item)),
+                gix::status::Item::IndexWorktree(item) => unstaged.extend(worktree_delta(&item, &mut untouched)),
                 gix::status::Item::TreeIndex(change) => staged_changes.push(change),
             }
         }
@@ -454,8 +458,9 @@ pub fn get_status_paths<R: GixRepo + ?Sized>(repo: &R, paths: &[std::path::PathB
             .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
             .index_worktree_rewrites(None);
         let mut out = Vec::new();
+        let mut untouched = Untouched::new(&repo);
         for item in platform.into_index_worktree_iter(patterns.iter().cloned()).map_err(gix_error)? {
-            out.extend(worktree_delta(&item.map_err(gix_error)?));
+            out.extend(worktree_delta(&item.map_err(gix_error)?, &mut untouched));
         }
         Ok(out)
     };
@@ -542,16 +547,23 @@ fn gix_workdir(repo: &gix::Repository) -> Result<&std::path::Path> {
         .ok_or_else(|| GitYasError::InvalidInput("this is a bare repository; it has no working tree".into()))
 }
 
-/// One index→worktree item, or `None` when it is no change (stat refresh, tracked directory contents).
-fn worktree_delta(item: &gix::status::index_worktree::Item) -> Option<Delta> {
+/// One index→worktree item, or `None` when it is no change (stat refresh, tracked directory contents, a
+/// file that only looks modified).
+fn worktree_delta(item: &gix::status::index_worktree::Item, untouched: &mut Untouched<'_>) -> Option<Delta> {
     use gix::status::index_worktree::Item;
     use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
     match item {
-        Item::Modification { rela_path, status, .. } => {
+        Item::Modification {
+            entry, rela_path, status, ..
+        } => {
             let change = match status {
                 EntryStatus::Conflict { .. } => DeltaChange::Conflicted,
                 EntryStatus::Change(Change::Removed) => DeltaChange::Deleted,
                 EntryStatus::Change(Change::Type { .. }) => DeltaChange::Typechange,
+                EntryStatus::Change(Change::Modification {
+                    executable_bit_changed: false,
+                    ..
+                }) if untouched.check(rela_path.as_ref(), &entry.id) => return None,
                 EntryStatus::Change(Change::Modification { .. }) => DeltaChange::Modified,
                 EntryStatus::Change(Change::SubmoduleModification(change)) => {
                     if change.is_dirty() != Some(true) {

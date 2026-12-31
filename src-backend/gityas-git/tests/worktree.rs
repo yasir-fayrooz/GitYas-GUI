@@ -7,7 +7,7 @@ mod worktree_support;
 use gityas_core::GitYasError;
 use gityas_core::diff::HunkRef;
 use gityas_core::models::{DeltaChange, FileState};
-use gityas_git::status::get_status;
+use gityas_git::status::{get_status, get_status_paths};
 use gityas_git::worktree::{discard_files, discard_hunk, stage_files, stage_hunk, unstage_files, unstage_hunk};
 use worktree_support::{TestRepo, delta, hunk_refs, renamed, split_cli_diff};
 
@@ -185,10 +185,8 @@ fn discarded_files_leave_the_status_when_line_endings_are_converted() {
     assert!(repo.read("f0.txt").windows(2).any(|w| w == b"\r\n"), "checked out with CRLF");
     assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
 
-    // A file already left behind like that (restored, stale size in the index) goes away with another discard.
+    // Written with the other line endings (another size than in the index): still the same content.
     repo.write("f0.txt", numbered(10));
-    assert_eq!(get_status(&repo.open()).unwrap().unstaged, [delta("f0.txt", DeltaChange::Modified)]);
-    discard_files(&repo.open(), &[delta("f0.txt", DeltaChange::Modified)]).unwrap();
     assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
 }
 
@@ -204,6 +202,65 @@ fn discarding_the_last_hunk_leaves_the_status_when_line_endings_are_converted() 
     let file = delta("f.txt", DeltaChange::Modified);
     discard_hunk(&r, &file, &hunk_refs(&r, &file, false)[0]).unwrap();
     assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
+}
+
+/// `.gitattributes` asks for normalized line endings, but the committed files have CRLF: what a checkout writes is not
+/// what staging would store, so a comparison of the content alone lists the file forever (on every platform).
+#[test]
+fn files_as_checked_out_are_not_changes_when_attributes_would_normalize_them() {
+    for attributes in ["*.txt text\n", "*.txt text eol=lf\n", "*.txt text eol=crlf\n"] {
+        let repo = TestRepo::init();
+        repo.write("a.txt", "one\r\ntwo\r\n");
+        repo.write("mixed.txt", "one\r\ntwo\n");
+        repo.commit_all("initial");
+        repo.write(".gitattributes", attributes);
+        repo.git(&["add", ".gitattributes"]);
+        repo.git(&["commit", "-qm", "attributes"]);
+        let status = || get_status(&repo.open()).unwrap();
+
+        // Written again with the same content, as an editor or a sync tool does.
+        repo.write("a.txt", "one\r\ntwo\r\n");
+        assert_eq!(status().unstaged, [], "{attributes:?}: same content");
+
+        // A real edit is listed, and goes away when it is discarded.
+        for file in ["a.txt", "mixed.txt"] {
+            repo.write(file, "one\r\nedited\r\n");
+            let edited = [delta(file, DeltaChange::Modified)];
+            assert_eq!(status().unstaged, edited, "{attributes:?}");
+            assert_eq!(get_status_paths(&repo.open(), &[file.into()]).unwrap(), edited, "{attributes:?}");
+            discard_files(&repo.open(), &edited).unwrap();
+            assert_eq!(status().unstaged, [], "{attributes:?}: {file} discarded");
+            assert_eq!(get_status_paths(&repo.open(), &[file.into()]).unwrap(), [], "{attributes:?}");
+            // Recorded in the index as well, so git and libgit2 (which guards checkouts) see it as clean.
+            let entry = repo.open().index().unwrap().get_path(file.as_ref(), 0).unwrap();
+            assert_eq!(u64::from(entry.file_size), repo.read(file).len() as u64, "{attributes:?}: {file}");
+        }
+
+        // Staged as a line-ending change: unstaging it leaves nothing behind.
+        let a = [delta("a.txt", DeltaChange::Modified)];
+        stage_files(&repo.open(), &a).unwrap();
+        assert_eq!(status().staged, a, "{attributes:?}");
+        unstage_files(&repo.open(), &a).unwrap();
+        assert_eq!(status(), FileState::default(), "{attributes:?}: unstaged");
+    }
+}
+
+/// Only the line endings on disk changed, and staging would store the same content: not a change ("No file changes").
+#[test]
+fn line_endings_that_staging_would_undo_are_not_changes() {
+    let repo = TestRepo::init();
+    repo.write(".gitattributes", "*.txt text eol=crlf\n");
+    repo.write("a.txt", "one\ntwo\n");
+    repo.commit_all("initial");
+    repo.write("a.txt", "one\r\ntwo\r\n");
+    assert_eq!(get_status(&repo.open()).unwrap(), FileState::default());
+    assert_eq!(get_status_paths(&repo.open(), &["a.txt".into()]).unwrap(), []);
+
+    // Without a conversion, line endings are content.
+    repo.write("b.md", "one\n");
+    repo.commit_all("b");
+    repo.write("b.md", "one\r\n");
+    assert_eq!(get_status(&repo.open()).unwrap().unstaged, [delta("b.md", DeltaChange::Modified)]);
 }
 
 #[test]
