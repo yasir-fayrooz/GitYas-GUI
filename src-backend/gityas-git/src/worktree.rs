@@ -240,6 +240,7 @@ fn refresh_index_stat(repo: &Repository, paths: &[PathBuf]) {
         index.read(false)?;
         let gix_repo = repo.gix().map_err(|e| git2::Error::from_str(&e.to_string()))?;
         let mut untouched = Untouched::new(&gix_repo);
+        let mut last = None;
         for path in paths {
             let Some(mut before) = index.get_path(path, 0) else { continue };
             // Adding hashes the file through the filters; anything but the same content must not end up staged.
@@ -251,9 +252,14 @@ fn refresh_index_stat(repo: &Repository, paths: &[PathBuf]) {
                 let as_written = gix::ObjectId::try_from(before.id.as_bytes()).is_ok_and(|id| untouched.check(before.path.as_bstr(), &id));
                 if as_written && let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) {
                     crate::filters::set_stat(&mut before, &meta);
+                    last = Some(meta);
                 }
                 index.add(&before)?;
             }
+        }
+        // libgit2 would store these files in another form too, so it must not compare their content.
+        if let Some(meta) = &last {
+            crate::filters::wait_to_be_newer(meta);
         }
         index.write()
     };

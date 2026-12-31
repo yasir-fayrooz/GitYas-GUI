@@ -92,6 +92,23 @@ fn checkout_discard_and_reset_leave_the_real_files() {
     assert_clean(&repo);
 }
 
+/// libgit2 compares the content of files that are not older than the index, without the filter, and would refuse the
+/// next checkout. Coarse file times (Linux) make them equal when the index is written right after the file.
+#[test]
+fn restored_files_are_older_than_the_index() {
+    let repo = filtered_repo();
+    repo.git(&["checkout", "-q", "-b", "other"]);
+    repo.write("a.up", "other\n");
+    repo.commit_all("two");
+    let mut git = repo.open();
+    let modified = |path: &str| std::fs::metadata(repo.path().join(path)).unwrap().modified().unwrap();
+    for branch in ["refs/heads/main", "refs/heads/other"].repeat(5) {
+        writing(&mut git, |g| branches::checkout_branch(g, branch).unwrap());
+        let gap = modified(".git/index").duration_since(modified("a.up")).unwrap();
+        assert!(gap >= Duration::from_millis(5), "{gap:?}");
+    }
+}
+
 #[test]
 fn a_file_that_cannot_be_converted_is_reported_and_stays_unchanged() {
     let repo = filtered_repo();

@@ -28,6 +28,10 @@ const MODE_EXEC: u32 = 0o100_755;
 /// File systems and clocks round differently: files this much older than the operation still count as written by it.
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
+/// Longer than the steps in which file times advance: they come from the system's timer, up to 10 ms on Linux and
+/// 16 ms on Windows.
+const FILE_TIME_STEP: Duration = Duration::from_millis(20);
+
 /// The names of the configured filter drivers.
 pub(crate) fn drivers(repo: &gix::Repository) -> Result<HashSet<BString>> {
     let options = gix::filter::Pipeline::options(repo).map_err(gix_error)?;
@@ -136,6 +140,16 @@ pub(crate) fn set_stat(entry: &mut git2::IndexEntry, meta: &std::fs::Metadata) {
     if let Some(time) = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()) {
         entry.mtime = git2::IndexTime::new(i32::try_from(time.as_secs()).unwrap_or(0), time.subsec_nanos());
     }
+}
+
+/// Waits until a file written now is newer than `written` (the entries just updated with [`set_stat`]); call it before
+/// writing the index. libgit2 trusts the recorded size and time only of files older than the index. It compares the
+/// content of the others, but without external filters: a real file next to its stored pointer then counts as a local
+/// change, and the next checkout or stash pop is refused.
+pub(crate) fn wait_to_be_newer(written: &std::fs::Metadata) {
+    // A time in the future (another machine's clock, on a network drive) has no age: wait one step.
+    let age = written.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    std::thread::sleep(FILE_TIME_STEP.saturating_sub(age));
 }
 
 /// Runs the filter of every filtered file among `paths` (repository-relative; missing files, links and folders are
@@ -294,11 +308,18 @@ pub fn restore_filtered(repo: &Repository, since: SystemTime, also: &[(PathBuf, 
     if !restored.is_empty() {
         let mut index = repo.index().map_err(git_error)?;
         index.read(true).map_err(git_error)?;
+        let mut last = None;
         for (path, id) in &restored {
             if let Some(mut entry) = index.get_path(path, 0).filter(|e| e.id == *id) {
-                set_stat(&mut entry, &std::fs::symlink_metadata(workdir.join(path))?);
+                let meta = std::fs::symlink_metadata(workdir.join(path))?;
+                set_stat(&mut entry, &meta);
                 index.add(&entry).map_err(git_error)?;
+                // Restored one after the other: the last one is the newest.
+                last = Some(meta);
             }
+        }
+        if let Some(meta) = &last {
+            wait_to_be_newer(meta);
         }
         index.write().map_err(git_error)?;
         tracing::debug!(files = restored.len(), "converted filtered files after a checkout");

@@ -21,6 +21,8 @@ How to write it:
   come back after every discard. They are no longer listed.
 - **No more "It isn't merged" warning for branches merged on GitHub or GitLab.** Deleting a local branch now also
   recognizes merges on the remote's main branch that you have fetched but not pulled, including squash and rebase merges.
+- **Git LFS files no longer block switching branches.** Right after a switch, discard or stash, an unchanged file could
+  count as edited, so the next switch or stash pop was refused with a conflict. This mostly happened on Linux.
 
 ## [1.3.1] - 2026-12-27
 
